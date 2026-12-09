@@ -1,6 +1,6 @@
 <?php
 
-namespace Plugin\LemonSupport;
+namespace Plugin\CustomerSupport;
 
 use App\Models\User;
 use Illuminate\Database\Eloquent\Builder;

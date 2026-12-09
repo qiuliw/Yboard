@@ -1,6 +1,6 @@
 <?php
 
-namespace Plugin\LemonSupport;
+namespace Plugin\CustomerSupport;
 
 use App\Models\Plugin;
 use App\Models\User;
@@ -138,7 +138,7 @@ class SupportWebSocket implements WebSocketProtocol
 
     private function isEnabled(): bool
     {
-        return Plugin::where('code', 'lemon_support')->where('is_enabled', true)->exists();
+        return Plugin::where('code', 'customer_support')->where('is_enabled', true)->exists();
     }
 
     private function activeTokenUser(?PersonalAccessToken $token): ?User

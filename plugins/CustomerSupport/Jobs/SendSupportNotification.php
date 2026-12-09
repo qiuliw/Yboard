@@ -1,12 +1,12 @@
 <?php
 
-namespace Plugin\LemonSupport\Jobs;
+namespace Plugin\CustomerSupport\Jobs;
 
 use App\Services\TelegramService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
-use Plugin\LemonSupport\SupportTelegram;
+use Plugin\CustomerSupport\SupportTelegram;
 
 class SendSupportNotification implements ShouldQueue
 {

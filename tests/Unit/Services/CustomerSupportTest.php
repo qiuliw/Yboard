@@ -16,14 +16,14 @@ use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
-use Plugin\LemonSupport\Jobs\SendSupportNotification;
-use Plugin\LemonSupport\SupportAttachments;
-use Plugin\LemonSupport\SupportChat;
-use Plugin\LemonSupport\SupportMessage;
-use Plugin\LemonSupport\SupportTelegram;
+use Plugin\CustomerSupport\Jobs\SendSupportNotification;
+use Plugin\CustomerSupport\SupportAttachments;
+use Plugin\CustomerSupport\SupportChat;
+use Plugin\CustomerSupport\SupportMessage;
+use Plugin\CustomerSupport\SupportTelegram;
 use Tests\TestCase;
 
-class LemonSupportTest extends TestCase
+class CustomerSupportTest extends TestCase
 {
     use RefreshDatabase;
 
@@ -33,8 +33,8 @@ class LemonSupportTest extends TestCase
 
         config(['app.key' => 'base64:' . base64_encode(random_bytes(32))]);
         $manager = app(PluginManager::class);
-        $manager->install('lemon_support');
-        Plugin::where('code', 'lemon_support')->update(['is_enabled' => true]);
+        $manager->install('customer_support');
+        Plugin::where('code', 'customer_support')->update(['is_enabled' => true]);
         $this->app->forgetInstance(PluginManager::class);
     }
 

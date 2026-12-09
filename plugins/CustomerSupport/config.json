@@ -1,0 +1,11 @@
+{
+    "name": "客服支持",
+    "code": "customer_support",
+    "version": "0.2.0",
+    "description": "为客户端提供独立客服聊天，并复用现有 Telegram Bot",
+    "author": "Yboard",
+    "type": "feature",
+    "require": {
+        "xboard": ">=1.0.0"
+    }
+}

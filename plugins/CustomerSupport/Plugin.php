@@ -1,13 +1,20 @@
 <?php
 
-namespace Plugin\LemonSupport;
+namespace Plugin\CustomerSupport;
 
 use App\Services\Plugin\AbstractPlugin;
+use Plugin\CustomerSupport\Jobs\SendSupportNotification;
 
 class Plugin extends AbstractPlugin
 {
     public function boot(): void
     {
+        // Jobs queued before the rename still use the original class name.
+        $legacyJob = 'Plugin\\LemonSupport\\Jobs\\SendSupportNotification';
+        if (!class_exists($legacyJob, false)) {
+            class_alias(SendSupportNotification::class, $legacyJob);
+        }
+
         $this->filter('websocket.protocols', [self::class, 'registerProtocol']);
         $this->filter('telegram.message.handle', [self::class, 'handleTelegramReply'], 5);
     }

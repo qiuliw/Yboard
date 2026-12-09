@@ -1,6 +1,6 @@
 <?php
 
-namespace Plugin\LemonSupport;
+namespace Plugin\CustomerSupport;
 
 use Illuminate\Database\Eloquent\Model;
 

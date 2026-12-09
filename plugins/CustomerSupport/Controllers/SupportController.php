@@ -1,14 +1,14 @@
 <?php
 
-namespace Plugin\LemonSupport\Controllers;
+namespace Plugin\CustomerSupport\Controllers;
 
 use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Validation\Rules\File;
-use Plugin\LemonSupport\SupportAttachments;
-use Plugin\LemonSupport\SupportChat;
+use Plugin\CustomerSupport\SupportAttachments;
+use Plugin\CustomerSupport\SupportChat;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class SupportController

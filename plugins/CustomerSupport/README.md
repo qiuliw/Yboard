@@ -1,4 +1,4 @@
-# Lemon 客服适配
+# 客服支持
 
 Lemon 客服是按账号保存的连续对话，消息、历史、附件和已读状态由本插件维护。网页客服继续使用面板工单。
 
@@ -6,7 +6,7 @@ Lemon 客服是按账号保存的连续对话，消息、历史、附件和已�
 
 ## 启用与接口
 
-在 Yboard 插件管理里安装并启用「Lemon 客服适配」，随后重启现有 `ws-server` 进程。自定义反向代理需将 `/api/v1/lemon-support/ws` 转发到原有的 WebSocket 服务。仓库的两份 Caddy 配置均已包含此路径。
+在 Yboard 插件管理里安装并启用「客服支持」，随后重启现有 `ws-server` 进程。自定义反向代理需将 `/api/v1/lemon-support/ws` 转发到原有的 WebSocket 服务。仓库的两份 Caddy 配置均已包含此路径。
 
 后续接入时，`onlineSupport` 的 HTTP 和 WebSocket 基础地址都使用面板域名下的 `/api/v1/lemon-support` 前缀。Lemon 会分别追加 `/messages/`、`/files/` 和 `/ws`，认证沿用该账号的登录令牌。
 

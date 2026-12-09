@@ -1,12 +1,12 @@
 <?php
 
-namespace Plugin\LemonSupport;
+namespace Plugin\CustomerSupport;
 
 use App\Models\Plugin;
 use App\Models\User;
 use App\Services\TelegramService;
 use Illuminate\Database\Eloquent\Builder;
-use Plugin\LemonSupport\Jobs\SendSupportNotification;
+use Plugin\CustomerSupport\Jobs\SendSupportNotification;
 use RuntimeException;
 
 class SupportTelegram
@@ -93,6 +93,6 @@ class SupportTelegram
     private function isEnabled(): bool
     {
         return admin_setting('telegram_bot_token')
-            && Plugin::whereIn('code', ['lemon_support', 'telegram'])->where('is_enabled', true)->count() === 2;
+            && Plugin::whereIn('code', ['customer_support', 'telegram'])->where('is_enabled', true)->count() === 2;
     }
 }

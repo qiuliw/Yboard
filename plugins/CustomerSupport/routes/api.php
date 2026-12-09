@@ -1,8 +1,8 @@
 <?php
 
 use Illuminate\Support\Facades\Route;
-use Plugin\LemonSupport\Controllers\SupportController;
-use Plugin\LemonSupport\SupportChat;
+use Plugin\CustomerSupport\Controllers\SupportController;
+use Plugin\CustomerSupport\SupportChat;
 
 Route::prefix(SupportChat::BASE_PATH)->group(function () {
     Route::get('/files/shared/{id}', [
