@@ -1435,6 +1435,13 @@ window.XBOARD_TRANSLATIONS['en-US'] = {
         "error": "Failed to send test email"
       }
     },
+    "session_policy": {
+      "title": "Session Policy",
+      "description": "Configure identity verification, the account limit per identity, and the login session limit.",
+      "disabled": "Enable Session Policy in Plugin Management.",
+      "load_error": "Could not load Session Policy.",
+      "retry": "Retry"
+    },
     "telegram": {
       "title": "Telegram Settings",
       "description": "Configure Telegram bot functionality for user notifications, account binding, and command interactions.",

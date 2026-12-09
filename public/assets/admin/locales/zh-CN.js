@@ -1345,6 +1345,13 @@ window.XBOARD_TRANSLATIONS['zh-CN'] = {
         "error": "测试邮件发送失败"
       }
     },
+    "session_policy": {
+      "title": "会话策略",
+      "description": "配置实名认证、同一证件可绑定的账号数量和登录会话上限。",
+      "disabled": "请在插件管理中启用会话策略。",
+      "load_error": "会话策略加载失败。",
+      "retry": "重试"
+    },
     "telegram": {
       "title": "Telegram设置",
       "description": "配置Telegram机器人功能，实现用户通知、账户绑定、指令交互等自动化服务。",
