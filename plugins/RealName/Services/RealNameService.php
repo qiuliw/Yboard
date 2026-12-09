@@ -3,6 +3,8 @@
 namespace Plugin\RealName\Services;
 
 use App\Models\Plugin;
+use App\Models\User;
+use App\Services\Plugin\HookManager;
 use Illuminate\Support\Facades\DB;
 use Plugin\RealName\Models\Identity;
 use Plugin\RealName\Models\Pending;
@@ -44,6 +46,7 @@ class RealNameService
         $limit = max(1, (int) ($config['account_limit'] ?? 1));
 
         return DB::transaction(function () use ($pending, $limit) {
+            $user = User::query()->lockForUpdate()->findOrFail($pending->panel_user_id);
             if (Identity::where('panel_user_id', $pending->panel_user_id)->exists()) {
                 Pending::where('verify_id', $pending->verify_id)->delete();
                 return true;
@@ -61,9 +64,10 @@ class RealNameService
                 'id_number_mask' => $pending->id_number_mask,
                 'verified_at' => now(),
             ]);
+            HookManager::call('real_name.verified', $user);
             Pending::where('verify_id', $pending->verify_id)->delete();
 
             return true;
-        });
+        }, 3);
     }
 }

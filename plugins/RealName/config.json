@@ -26,6 +26,12 @@
             "label": "启用实名认证",
             "description": "开启后用户可在客户端完成支付宝实名认证"
         },
+        "trial_on_verification": {
+            "type": "boolean",
+            "default": false,
+            "label": "实名通过后发放试用",
+            "description": "开启后，面板配置的试用套餐和时长在首次实名通过时生效。"
+        },
         "app_id": {
             "type": "string",
             "default": "",

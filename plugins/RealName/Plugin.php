@@ -2,7 +2,9 @@
 
 namespace Plugin\RealName;
 
+use App\Models\User;
 use App\Services\Plugin\AbstractPlugin;
+use App\Services\UserService;
 use Laravel\Sanctum\Sanctum;
 use Plugin\RealName\Models\AccountSession;
 
@@ -12,6 +14,11 @@ class Plugin extends AbstractPlugin
     {
         Sanctum::usePersonalAccessTokenModel(AccountSession::class);
         $this->filter('guest_comm_config', [$this, 'injectRealNameConfig']);
+
+        if ($this->getConfig('enabled', false) && $this->getConfig('trial_on_verification', false)) {
+            $this->filter('user.trial.on_registration', fn (bool $enabled): bool => false);
+            $this->listen('real_name.verified', fn (User $user) => app(UserService::class)->grantTryOutPlan($user));
+        }
     }
 
     public function injectRealNameConfig(array $data): array

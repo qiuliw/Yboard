@@ -179,7 +179,7 @@ class UserService
         // 处理计划
         if (isset($data['plan_id'])) {
             $this->setPlanForUser($user, $data['plan_id'], $data['expired_at'] ?? null);
-        } else {
+        } elseif (HookManager::filter('user.trial.on_registration', true)) {
             $this->setTryOutPlan(user: $user);
         }
 
@@ -265,22 +265,31 @@ class UserService
         return $user;
     }
 
-    /**
-     * 设置试用计划
-     */
-    private function setTryOutPlan(User $user): void
+    public function grantTryOutPlan(User $user): void
     {
-        if (!(int) admin_setting('try_out_plan_id', 0))
+        if ($user->banned || (int) $user->plan_id > 0 || (int) $user->transfer_enable > 0) {
             return;
+        }
 
-        $plan = Plan::find(admin_setting('try_out_plan_id'));
-        if (!$plan)
-            return;
+        if ($this->setTryOutPlan($user)) {
+            $user->save();
+        }
+    }
+
+    private function setTryOutPlan(User $user): bool
+    {
+        $planId = (int) admin_setting('try_out_plan_id', 0);
+        $plan = $planId > 0 ? Plan::find($planId) : null;
+        if (!$plan) {
+            return false;
+        }
 
         $user->transfer_enable = $plan->transfer_enable * 1073741824;
         $user->plan_id = $plan->id;
         $user->group_id = $plan->group_id;
         $user->expired_at = time() + (admin_setting('try_out_hour', 1) * 3600);
         $user->speed_limit = $plan->speed_limit;
+
+        return true;
     }
 }
