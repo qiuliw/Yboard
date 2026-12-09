@@ -1,0 +1,237 @@
+<?php
+
+namespace Plugin\IpExits\Services;
+
+use App\Models\Order;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Plugin\IpExits\Models\FulfillmentPolicy;
+
+class ProcurementService
+{
+    public const PROVIDER_TYPES = ['wanzihk' => 'Wanzihk'];
+
+    public static function settingsFor(object $request, ?FulfillmentPolicy $policy): array
+    {
+        return [
+            'provider_id' => $request->provider_id ?? $policy?->provider_id,
+            'product' => $request->product ?? $policy?->product,
+            'business' => $request->business ?? $policy?->business,
+            'country' => $request->city ? $request->country : ($request->country ?? $policy?->country),
+            'city' => $request->city ?? $policy?->city,
+            'days' => $request->days ?? $policy?->days,
+        ];
+    }
+
+    public function begin(string $requestId): string
+    {
+        [$job, $purchase, $provider] = DB::transaction(function () use ($requestId) {
+            $request = $this->paidRequest($requestId);
+            $previous = DB::table('ip_jobs')->where('request_id', $requestId)->orderByDesc('created_at')->first();
+            if ($previous) {
+                if ($previous->status === 'succeeded' && $request->resource_id) {
+                    return [$previous->id, null, null];
+                }
+
+                throw new \RuntimeException('原采购结果需核对，请关联已购资源后继续');
+            }
+
+            $policy = $request->policy_id ? FulfillmentPolicy::find($request->policy_id) : null;
+            if (!$policy) {
+                throw new \RuntimeException('订单未关联履约策略');
+            }
+            $purchase = self::settingsFor($request, $policy);
+            if (!$purchase['provider_id'] || !in_array($purchase['product'], ['native', 'broadcast'], true)
+                || trim((string) $purchase['business']) === '' || trim((string) $purchase['city']) === '' || !$purchase['days']) {
+                throw new \RuntimeException('请在履约策略中配置供应商、采购产品、城市和租期');
+            }
+            $provider = $this->provider($purchase['provider_id'], lock: true);
+
+            $job = (string) Str::uuid();
+            DB::table('ip_jobs')->insert([
+                'id' => $job,
+                'request_id' => $requestId,
+                'purchase_key' => $requestId,
+                'provider_id' => $provider->id,
+                'operation' => json_encode(['product' => $purchase['product'], 'business' => $purchase['business']], JSON_THROW_ON_ERROR),
+                'status' => 'running',
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+            DB::table('ip_requests')->where('id', $requestId)->update($purchase + [
+                'status' => 'fulfilling', 'updated_at' => now(),
+            ]);
+
+            return [$job, $purchase, $provider];
+        });
+
+        if (!$provider) {
+            return $job;
+        }
+
+        try {
+            $providerId = $provider->id;
+            $nodes = WanzihkClient::fromProvider($provider)->purchase(
+                $purchase['product'], $purchase['business'], $purchase['city'], (int) $purchase['days']
+            );
+            if (count($nodes) !== 1) {
+                throw new \RuntimeException('供应商返回数量与订单不一致');
+            }
+            $node = $this->normalizeNode(reset($nodes));
+            if ($node['status'] !== 'available') {
+                throw new \RuntimeException('供应商返回的 IP 已停用或已到期');
+            }
+
+            DB::transaction(function () use ($requestId, $providerId, $node, $job) {
+                $request = $this->paidRequest($requestId);
+                $this->provider($providerId, lock: true);
+                $this->assertLocation($request, $node['country'], $node['city']);
+                $id = $this->storeResource($providerId, $node, $requestId);
+                $this->completePurchase($requestId, $job, $id);
+            });
+        } catch (\Throwable $e) {
+            DB::table('ip_jobs')->where('id', $job)->where('status', 'running')->update([
+                'status' => 'unknown',
+                'result' => json_encode(['message' => '请同步供应商并核对原采购结果']),
+                'updated_at' => now(),
+            ]);
+            throw new \RuntimeException('采购结果需核对，请勿重复付款或采购', previous: $e);
+        }
+
+        return $job;
+    }
+
+    public function resolve(string $requestId, string $resourceId): void
+    {
+        DB::transaction(function () use ($requestId, $resourceId) {
+            $request = $this->paidRequest($requestId);
+            $job = DB::table('ip_jobs')->where('request_id', $requestId)->lockForUpdate()->orderByDesc('created_at')->first();
+            if (!$job || ($job->status !== 'unknown'
+                && !($job->status === 'running' && Carbon::parse($job->updated_at)->lt(now()->subMinutes(2))))) {
+                throw new \RuntimeException('当前订单没有待核对的采购任务');
+            }
+
+            $resource = DB::table('ip_resources')->where('id', $resourceId)->lockForUpdate()->first();
+            if (!$resource || $resource->provider_id !== $job->provider_id || $resource->status !== 'available'
+                || $resource->user_id || $resource->purchase_request_id || !$resource->expires_at
+                || Carbon::parse($resource->expires_at)->isPast()) {
+                throw new \RuntimeException('请选择本供应商同步到库存的有效出口');
+            }
+
+            $this->assertLocation($request, $resource->country, $resource->city);
+            DB::table('ip_resources')->where('id', $resourceId)->update([
+                'purchase_request_id' => $requestId, 'status' => 'reserved', 'updated_at' => now(),
+            ]);
+            $this->completePurchase($requestId, $job->id, $resourceId);
+        });
+    }
+
+    public function sync(string $providerId, string $product = 'native'): array
+    {
+        $nodes = array_map($this->normalizeNode(...), WanzihkClient::fromProvider($this->provider($providerId))->syncList($product));
+        DB::transaction(function () use ($providerId, $nodes) {
+            $this->provider($providerId, lock: true);
+            foreach ($nodes as $node) {
+                $this->storeResource($providerId, $node);
+            }
+        });
+
+        return ['imported' => count($nodes), 'total' => count($nodes)];
+    }
+
+    private function paidRequest(string $id): object
+    {
+        $request = DB::table('ip_requests')->where('id', $id)->lockForUpdate()->first();
+        if (!$request || !in_array($request->status, ['paid', 'fulfilling'], true)
+            || !Order::whereKey($request->order_id)->where('user_id', $request->user_id)
+                ->where('status', Order::STATUS_COMPLETED)->where('paid_at', '>', 0)->exists()) {
+            throw new \RuntimeException('请等待订单付款并完成面板开通');
+        }
+
+        return $request;
+    }
+
+    private function provider(string $id, bool $lock = false): object
+    {
+        $query = DB::table('ip_providers')->where('id', $id)->where('enabled', true)->where('kind', 'wanzihk');
+        $provider = ($lock ? $query->lockForUpdate() : $query)->first();
+        if (!$provider || !$provider->user_id || !$provider->token) {
+            throw new \RuntimeException('供应商账户未配置或未启用');
+        }
+
+        return $provider;
+    }
+
+    private function assertLocation(object $request, ?string $country, ?string $city): void
+    {
+        if (($request->country && strcasecmp($request->country, (string) $country) !== 0)
+            || ($request->city && strcasecmp($request->city, (string) $city) !== 0)) {
+            throw new \RuntimeException('采购出口的地区与订单不一致');
+        }
+    }
+
+    private function normalizeNode(mixed $raw): array
+    {
+        $address = $raw['proxy_address'] ?? '';
+        $externalId = filter_var($raw['proxy_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        $port = filter_var($raw['port'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 65535]]);
+        $expires = filter_var($raw['expired_at_unix'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (!filter_var($address, FILTER_VALIDATE_IP) || !$externalId || !$port || !$expires
+            || !is_string($raw['username'] ?? null) || !is_string($raw['password'] ?? null)) {
+            throw new \RuntimeException('供应商出口的地址、凭据或有效期不完整');
+        }
+
+        $expiresAt = Carbon::createFromTimestamp($expires)->utc();
+
+        return [
+            'external_id' => (string) $externalId,
+            'public_ip' => $address,
+            'country' => $raw['country_code'] ?? null,
+            'city' => $raw['city_name'] ?? null,
+            'protocol' => 'socks5',
+            'expires_at' => $expiresAt,
+            'status' => (int) ($raw['proxy_status'] ?? 0) === 1 && empty($raw['expired']) && $expiresAt->isFuture()
+                ? 'available' : 'unavailable',
+            'meta' => json_encode(['endpoint' => Crypt::encryptString(json_encode([
+                'host' => $address, 'port' => $port, 'username' => $raw['username'], 'password' => $raw['password'],
+            ], JSON_THROW_ON_ERROR))], JSON_THROW_ON_ERROR),
+        ];
+    }
+
+    private function storeResource(string $providerId, array $node, ?string $requestId = null): string
+    {
+        $existing = DB::table('ip_resources')->where('provider_id', $providerId)
+            ->where('external_id', $node['external_id'])->lockForUpdate()->first();
+        if ($existing && ($existing->user_id || $existing->purchase_request_id)) {
+            if ($requestId !== null) {
+                throw new \RuntimeException('该出口已分配或保留给其他订单');
+            }
+
+            return $existing->id;
+        }
+
+        $id = $existing->id ?? (string) Str::uuid();
+        if ($requestId !== null) {
+            $node['purchase_request_id'] = $requestId;
+            $node['status'] = 'reserved';
+        }
+
+        DB::table('ip_resources')->updateOrInsert(['id' => $id], $node + [
+            'provider_id' => $providerId, 'created_at' => $existing->created_at ?? now(), 'updated_at' => now(),
+        ]);
+
+        return $id;
+    }
+
+    private function completePurchase(string $requestId, string $job, string $resource): void
+    {
+        DB::table('ip_requests')->where('id', $requestId)->update([
+            'resource_id' => $resource, 'status' => 'fulfilling', 'updated_at' => now(),
+        ]);
+        DB::table('ip_jobs')->where('id', $job)->update([
+            'status' => 'succeeded', 'result' => json_encode(['resource_id' => $resource]), 'updated_at' => now(),
+        ]);
+    }
+}

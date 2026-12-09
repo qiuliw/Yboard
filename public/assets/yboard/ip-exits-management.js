@@ -1,0 +1,479 @@
+(() => {
+  const {request} = window.yboardIp;
+  const sections = {
+    policies: '履约策略',
+    providers: '供应商',
+    requests: '采购申请',
+    inventory: '库存',
+    jobs: '履约任务',
+  };
+  const modes = {
+    manual: '手动开通',
+    automatic: '自动采购并开通',
+  };
+  const products = {native: '原生 IP', broadcast: '广播 IP'};
+  const states = {
+    awaiting_payment: '待付款',
+    paid: '已付款',
+    fulfilling: '履约中',
+    active: '已开通',
+    expired: '已到期',
+    pending: '待处理',
+    running: '采购中',
+    unknown: '待核对',
+    succeeded: '已采购',
+    awaiting_resource: '等待资源',
+    blocked: '暂缓',
+    failed: '失败',
+    completed: '已完成',
+    cancelled: '已取消',
+  };
+  const region = item => [item.country, item.city].filter(Boolean).join(' ') || '—';
+  const requestNumber = item => item.trade_no || item.id.slice(0, 8);
+  const providerOptions = data => data.providers.filter(provider =>
+    Number(provider.enabled) === 1 && Object.hasOwn(data.providerTypes, provider.kind)
+  );
+  const matchingInventory = (data, item) => data.inventory.filter(ip => ip.provider_id === item.purchase?.provider_id);
+  const endpoint = (prefix, id, suffix = '') => `${prefix}/${encodeURIComponent(id)}${suffix}`;
+
+  function describeDialog(type, item, data) {
+    const options = rows => rows.map(({id, name}) => [String(id), name]);
+    switch (type) {
+      case 'policy': {
+        const nodes = options(data.nodes);
+        const providers = options(providerOptions(data));
+        return {
+          title: item ? '编辑策略' : '新增策略', path: '/policies', success: '策略已保存', columns: 2,
+          fields: [
+            {name: 'name', label: '策略名称', required: true, maxLength: 128, fullWidth: true},
+            {name: 'server_id', label: '履约节点', options: nodes, required: true, placeholder: '选择普通节点',
+              hint: nodes.length === 0 ? '请先在「节点管理」添加普通节点。' : undefined},
+            {name: 'mode', label: '开通方式', options: Object.entries(modes), required: true},
+            {name: 'procurement', label: '采购设置', type: 'heading'},
+            {name: 'provider_id', label: '采购供应商', options: providers, required: true, placeholder: '选择供应商',
+              hint: providers.length === 0 ? '请先在「供应商」添加并启用账号。' : undefined},
+            {name: 'product', label: '产品', options: Object.entries(products), required: true},
+            {name: 'country', label: '国家或地区代码', maxLength: 8, placeholder: 'US'},
+            {name: 'city', label: '城市', required: true, maxLength: 128},
+            {name: 'days', label: '采购天数', type: 'number', min: 1, max: 366, required: true},
+            {name: 'business', label: '业务场景', required: true, maxLength: 128},
+          ],
+          values: {
+            name: item?.name ?? '', server_id: nodes.some(([id]) => id === String(item?.server_id)) ? String(item.server_id) : '',
+            mode: item?.mode ?? 'manual',
+            provider_id: providers.some(([id]) => id === item?.provider_id) ? item.provider_id : '',
+            country: item?.country ?? '', city: item?.city ?? '', days: item?.days ?? 30,
+            product: item?.product ?? 'native', business: item?.business ?? 'other',
+          },
+          payload: values => ({...values, id: item?.id ?? null, server_id: Number(values.server_id), days: Number(values.days)}),
+        };
+      }
+      case 'delete-policy':
+        return {
+          title: '删除策略', description: `确定删除「${item.name}」吗？`, success: '策略已删除',
+          path: endpoint('/policies', item.id), method: 'DELETE', destructive: true, submitLabel: '删除',
+        };
+      case 'provider': {
+        const kinds = Object.entries(data.providerTypes);
+        return {
+          title: item ? '编辑供应商' : '新增供应商', path: '/providers', success: '供应商已保存',
+          fields: [
+            {name: 'name', label: '显示名称', required: true, maxLength: 128},
+            {name: 'kind', label: '供应商类型', options: kinds, required: true, placeholder: '选择供应商类型'},
+            {name: 'user_id', label: '账号 ID', required: true, maxLength: 128, autoComplete: 'off'},
+            {name: 'token', label: 'API 密钥', type: 'password', required: !item, maxLength: 2000,
+              autoComplete: 'new-password', placeholder: item ? '留空保留当前密钥' : undefined},
+            {name: 'enabled', label: '启用供应商', type: 'checkbox'},
+          ],
+          values: {
+            name: item?.name ?? '',
+            kind: item ? (Object.hasOwn(data.providerTypes, item.kind) ? item.kind : '') : (kinds[0]?.[0] ?? ''),
+            user_id: item?.user_id ?? '', token: '', enabled: item ? Number(item.enabled) === 1 : true,
+          },
+          payload: values => ({...values, id: item?.id ?? null}),
+        };
+      }
+      case 'sync-provider':
+        return {
+          title: '同步供应商库存', description: item.name, success: '库存已同步', submitLabel: '同步库存',
+          path: endpoint('/providers', item.id, '/sync'), method: 'POST',
+          fields: [{name: 'product', label: '产品', options: Object.entries(products), required: true}],
+          values: {product: 'native'},
+          payload: values => values,
+        };
+      case 'purchase':
+        return {
+          title: '采购落地 IP',
+          description: `订单 ${requestNumber(item)} · ${item.provider_name} · ${item.purchase_city} · ${item.purchase_days} 天`,
+          path: endpoint('/requests', item.id, '/purchase'), method: 'POST', submitLabel: '确认采购', success: '采购完成',
+        };
+      case 'resolve':
+        return {
+          title: '关联原采购', description: '选择已向供应商核对的本单出口。',
+          path: endpoint('/requests', item.id, '/purchase/resolve'), method: 'POST', submitLabel: '关联', success: '已关联原采购',
+          fields: [{
+            name: 'resource_id', label: '已购资源', required: true, placeholder: '选择库存中的出口',
+            options: matchingInventory(data, item).map(ip => [ip.id, [ip.public_ip, ip.city].filter(Boolean).join(' ')]),
+          }],
+          values: {resource_id: ''},
+          payload: values => values,
+        };
+    }
+  }
+
+  function Editor({react, ui, dialog, busy, error, onClose, onSave}) {
+    const h = react.createElement;
+    const form = react.useRef(null);
+    const prefix = react.useId();
+    const [values, setValues] = react.useState(dialog.values ?? {});
+    const [validationError, setValidationError] = react.useState('');
+    const fields = dialog.fields ?? [];
+
+    function update(name, value) {
+      setValidationError('');
+      setValues(current => ({...current, [name]: value}));
+    }
+
+    function submit(event) {
+      event.preventDefault();
+      const missing = fields.find(field => field.required && !String(values[field.name] ?? '').trim());
+      if (missing) {
+        setValidationError(missing.options?.length === 0 && missing.hint ? missing.hint : `请填写或选择${missing.label}`);
+        form.current.elements.namedItem(missing.name)?.focus();
+        return;
+      }
+      onSave(dialog.payload?.(values));
+    }
+
+    return h(ui.Dialog, {open: true, onOpenChange: open => { if (!open) onClose(); }},
+      h(ui.DialogPanel, {
+        title: dialog.title, description: dialog.description, isDestructive: dialog.destructive,
+        submitLabel: dialog.submitLabel ?? '保存', isSubmitting: busy,
+        onCancel: onClose, onConfirm: () => form.current.requestSubmit(),
+      },
+      h('form', {ref: form, onSubmit: submit, className: 'space-y-4'},
+        h('div', {className: dialog.columns === 2 ? 'grid gap-4 sm:grid-cols-2' : 'space-y-4'},
+        fields.map(({name, label, options, placeholder, type, required, fullWidth, hint, ...attributes}) => {
+          if (type === 'heading') {
+            return h('h3', {key: name, className: 'border-t pt-4 text-sm font-semibold sm:col-span-2'}, label);
+          }
+          const id = `${prefix}-${name}`;
+          let control;
+          if (options) {
+            control = h(ui.Select, {
+              value: values[name], disabled: busy || options.length === 0, onValueChange: value => update(name, value),
+            }, h(ui.Trigger, {id, name, 'aria-required': required, 'aria-describedby': hint ? `${id}-hint` : undefined}, h(ui.Value, {placeholder})),
+            h(ui.Options, null, options.map(([key, text]) => h(ui.Option, {key, value: key}, text))));
+          } else if (type === 'checkbox') {
+            return h('div', {key: name, className: 'flex items-center gap-2'},
+              h(ui.Checkbox, {id, checked: values[name], disabled: busy, onCheckedChange: value => update(name, value === true)}),
+              h(ui.Label, {htmlFor: id}, label));
+          } else {
+            const Input = type === 'password' ? ui.PasswordInput : ui.Input;
+            control = h(Input, {
+              ...attributes, id, name, ...(Input === ui.Input ? {type} : {}), value: values[name], placeholder, required, disabled: busy,
+              onChange: event => update(name, event.target.value),
+            });
+          }
+          return h('div', {key: name, className: fullWidth ? 'space-y-2 sm:col-span-2' : 'space-y-2'},
+            h(ui.Label, {htmlFor: id}, label), control,
+            hint ? h('p', {id: `${id}-hint`, className: 'text-xs text-muted-foreground'}, hint) : null);
+        })),
+        validationError || error ? h('p', {role: 'alert', className: 'text-sm text-destructive'}, validationError || error) : null,
+      )));
+  }
+
+  function describeTable(tab, data, open, run, {edit, remove, more, badge}) {
+    const cell = (name, get, filter = get) => ({name, get, filter});
+    const actions = get => ({name: '操作', get, actions: true});
+    const state = item => states[item.status] ?? item.status;
+    const showStatus = item => badge(state(item), item.status === 'failed' ? 'destructive' : 'secondary');
+    const enabled = item => Number(item.enabled) === 1;
+    const providerKind = item => Object.hasOwn(data.providerTypes, item.kind) ? data.providerTypes[item.kind] : item.kind;
+    const providers = new Map(data.providers.map(provider => [provider.id, provider.name]));
+
+    switch (tab) {
+      case 'policies':
+        return {
+          add: '新增策略', editor: 'policy',
+          columns: [
+            cell('策略名称', item => item.name),
+            cell('履约节点', item => item.server?.name ?? '待配置'),
+            cell('开通方式', item => modes[item.mode] ?? item.mode),
+            cell('采购供应商', item => providers.get(item.provider_id) ?? '待配置'),
+            cell('采购地区', region),
+            cell('绑定套餐', item => item.plan_options_count),
+            actions(item => [
+              edit(() => open('policy', item)),
+              remove(() => open('delete-policy', item), Number(item.plan_options_count) > 0 ? '策略仍绑定套餐' : undefined),
+            ]),
+          ],
+        };
+      case 'providers':
+        return {
+          add: '新增供应商', editor: 'provider',
+          columns: [
+            cell('名称', item => item.name),
+            cell('类型', providerKind),
+            cell('账号 ID', item => item.user_id),
+            cell('状态', item => badge(enabled(item) ? '已启用' : '已停用', enabled(item) ? 'secondary' : 'outline'),
+              item => enabled(item) ? '已启用' : '已停用'),
+            actions(item => [
+              edit(() => open('provider', item)),
+              more('同步库存', () => open('sync-provider', item), {
+                opensDialog: true,
+                disabled: !enabled(item) || !Object.hasOwn(data.providerTypes, item.kind),
+              }),
+            ]),
+          ],
+        };
+      case 'requests':
+        return {
+          columns: [
+            cell('订单 / 申请', requestNumber, item => [requestNumber(item), item.id].join(' ')),
+            cell('用户', item => item.user_id),
+            cell('履约策略', item => item.policy_name),
+            cell('采购供应商', item => item.provider_name ?? '待配置'),
+            cell('地区', item => region({country: item.purchase_country, city: item.purchase_city})),
+            cell('状态', showStatus, state),
+            cell('采购结果', item => item.purchase ? (states[item.purchase.status] ?? item.purchase.status) : '—'),
+            actions(item => {
+              if (!item.purchase && !item.resource_id && ['paid', 'fulfilling'].includes(item.status)) {
+                return more('采购', () => open('purchase', item), {
+                  opensDialog: true, disabled: !item.can_purchase,
+                  reason: item.can_purchase ? undefined : '请在履约策略中补齐采购设置',
+                });
+              }
+              if (!item.resource_id && ['running', 'unknown'].includes(item.purchase?.status)) {
+                return more('关联原采购', () => open('resolve', item), {
+                  opensDialog: true, disabled: !matchingInventory(data, item).length,
+                });
+              }
+              return null;
+            }),
+          ],
+        };
+      case 'inventory':
+        return {
+          columns: [
+            cell('IP 地址', item => item.public_ip),
+            cell('供应商', item => providers.get(item.provider_id) ?? '—'),
+            cell('外部 ID', item => item.external_id),
+            cell('地区', region),
+          ],
+        };
+      case 'jobs':
+        return {
+          columns: [
+            cell('订单', item => item.trade_no || item.order_id),
+            cell('套餐', item => item.plan_name),
+            cell('状态', showStatus, state),
+            cell('处理结果', item => item.last_error),
+            actions(item => {
+              if (!item.policy_id) return null;
+              if (['failed', 'awaiting_resource', 'blocked'].includes(item.status)) {
+                return more('重试履约', () => run(endpoint('/fulfillment/jobs', item.id, '/retry'), 'POST', undefined, '任务已重新排队'));
+              }
+              if (item.status === 'pending' && item.resource_id) {
+                return more('开通独享 IP', () => run(endpoint('/fulfillment/jobs', item.id, '/provision'), 'POST', undefined, '独享 IP 已开通'));
+              }
+              return null;
+            }),
+          ],
+        };
+    }
+  }
+
+  function ActionMenu({react, ui, label, onSelect, busy, disabled, reason, opensDialog}) {
+    const h = react.createElement;
+    const [open, setOpen] = react.useState(false);
+    const openAfterClose = react.useRef(null);
+    return h(ui.Menu, {modal: false, open, onOpenChange: setOpen},
+      h(ui.MenuTrigger, {asChild: true}, h(ui.Button, {
+        variant: 'ghost', size: 'icon', className: 'h-8 w-8 p-0 hover:bg-muted',
+        disabled: busy, 'aria-label': '更多操作', title: '更多操作',
+      }, h(ui.MoreIcon, {className: 'size-4', 'aria-hidden': true}))),
+      h(ui.MenuContent, {
+        align: 'end', className: 'w-40',
+        onKeyDown: event => {
+          if (event.key === 'Escape') setOpen(false);
+        },
+        onCloseAutoFocus: event => {
+          if (!openAfterClose.current) return;
+          event.preventDefault();
+          const open = openAfterClose.current;
+          openAfterClose.current = null;
+          open();
+        },
+      },
+        h(ui.MenuItem, {
+          className: 'cursor-pointer', disabled: busy || disabled, 'aria-haspopup': opensDialog ? 'dialog' : undefined,
+          onSelect: () => {
+            if (opensDialog) openAfterClose.current = onSelect;
+            else onSelect();
+          },
+        }, label),
+        reason ? h('p', {className: 'px-2 pb-1 text-xs text-muted-foreground'}, reason) : null,
+      ),
+    );
+  }
+
+  function SectionTable({react, ui, tab, data, loading, busy, open, run, refresh}) {
+    const h = react.createElement;
+    const [query, setQuery] = react.useState('');
+    const title = sections[tab];
+    const edit = onClick => h(ui.Button, {
+      key: 'edit', variant: 'ghost', size: 'icon', className: 'h-8 w-8 hover:bg-muted',
+      onClick, disabled: busy, 'aria-label': '编辑', 'aria-haspopup': 'dialog', title: '编辑',
+    }, h(ui.EditIcon, {className: 'h-4 w-4 text-muted-foreground hover:text-foreground', 'aria-hidden': true}));
+    const remove = (onClick, reason) => h('span', {key: 'delete', title: reason}, h(ui.Button, {
+      variant: 'ghost', size: 'icon', className: 'h-8 w-8 hover:bg-red-100 dark:hover:bg-red-900',
+      onClick, disabled: busy || Boolean(reason), 'aria-label': '删除', 'aria-haspopup': 'dialog', title: '删除',
+    }, h(ui.DeleteIcon, {className: 'h-4 w-4 text-muted-foreground hover:text-red-600 dark:hover:text-red-400', 'aria-hidden': true})));
+    const more = (label, onSelect, options) => h(ActionMenu, {key: label, react, ui, label, onSelect, busy, ...options});
+    const badge = (label, variant = 'secondary') => h(ui.Badge, {variant}, label);
+    const config = describeTable(tab, data, open, run, {edit, remove, more, badge});
+    const columns = config.columns.map(({name, get, filter, actions}) => actions ? {
+      id: 'actions',
+      size: 80,
+      header: ({column}) => h(ui.DataTableColumnHeader, {column, className: 'justify-end', title: name}),
+      cell: ({row}) => h('div', {className: 'flex items-center justify-center'}, get(row.original)),
+    } : {
+      id: name,
+      accessorFn: filter,
+      header: ({column}) => h(ui.DataTableColumnHeader, {column, title: name}),
+      cell: ({row}) => get(row.original) ?? '—',
+    });
+    const table = ui.useReactTable({
+      columns,
+      data: data[tab],
+      getRowId: row => String(row.id),
+      getCoreRowModel: ui.getCoreRowModel(),
+      getFilteredRowModel: ui.getFilteredRowModel(),
+      getSortedRowModel: ui.getSortedRowModel(),
+      getPaginationRowModel: ui.getPaginationRowModel(),
+      getColumnCanGlobalFilter: () => true,
+      globalFilterFn: (row, columnId, value) =>
+        String(row.getValue(columnId) ?? '').toLocaleLowerCase().includes(value),
+      state: {globalFilter: query.trim().toLocaleLowerCase()},
+      initialState: {columnPinning: {right: ['actions']}},
+    });
+
+    return h(ui.DataTable, {
+      table,
+      isLoading: loading,
+      showPagination: table.getRowCount() > 0,
+      mobilePrimaryField: columns[0].id,
+      toolbar: h('div', {className: 'flex flex-wrap items-center gap-2 sm:flex-nowrap'},
+        config.add ? h(ui.Button, {
+          variant: 'outline', size: 'sm', className: 'gap-2', disabled: busy,
+          onClick: () => open(config.editor), 'aria-haspopup': 'dialog',
+        }, h(ui.PlusIcon, {className: 'size-3.5', 'aria-hidden': true}), config.add) : null,
+        h(ui.Input, {
+          type: 'search', className: 'h-8 w-[150px] lg:w-[250px]',
+          value: query, placeholder: `搜索${title}…`, 'aria-label': `搜索${title}`,
+          onChange: event => setQuery(event.target.value),
+        }),
+        h(ui.Button, {variant: 'outline', size: 'sm', className: 'ml-auto gap-2', loading, disabled: busy, onClick: refresh},
+          loading ? null : h(ui.RefreshIcon, {className: 'size-3.5', 'aria-hidden': true}), '刷新'),
+      ),
+    });
+  }
+
+  function Management({react, ui}) {
+    const h = react.createElement;
+    const controller = react.useRef(null);
+    const mutation = react.useRef(false);
+    const mounted = react.useRef(false);
+    const [tab, setTab] = react.useState('policies');
+    const [data, setData] = react.useState(null);
+    const [loading, setLoading] = react.useState(true);
+    const [error, setError] = react.useState('');
+    const [busy, setBusy] = react.useState(false);
+    const [dialog, setDialog] = react.useState(null);
+    const [dialogError, setDialogError] = react.useState('');
+
+    const refresh = react.useCallback(async () => {
+      controller.current?.abort();
+      const next = new AbortController();
+      controller.current = next;
+      setError('');
+      setLoading(true);
+      try {
+        const result = await request('/admin-data', {signal: next.signal});
+        if (!next.signal.aborted) setData(result);
+      } catch (failure) {
+        if (!next.signal.aborted) setError(failure.message);
+      } finally {
+        if (!next.signal.aborted) setLoading(false);
+      }
+    }, []);
+
+    react.useEffect(() => {
+      mounted.current = true;
+      refresh();
+      return () => {
+        mounted.current = false;
+        controller.current?.abort();
+      };
+    }, [refresh]);
+
+    function open(type, item) {
+      setDialogError('');
+      setDialog(describeDialog(type, item, data));
+    }
+
+    function close() {
+      if (!mutation.current) setDialog(null);
+    }
+
+    async function run(path, method, body, success) {
+      if (mutation.current) return;
+      mutation.current = true;
+      setBusy(true);
+      setDialogError('');
+      try {
+        await request(path, {method, body});
+        if (mounted.current) {
+          setDialog(null);
+          ui.toast.success(success);
+          await refresh();
+        }
+      } catch (failure) {
+        if (mounted.current) {
+          if (dialog) setDialogError(failure.message);
+          else ui.toast.error(failure.message);
+        }
+      } finally {
+        mutation.current = false;
+        if (mounted.current) setBusy(false);
+      }
+    }
+
+    return h('section', {className: 'min-w-0 space-y-4'},
+      h('h2', {className: 'text-2xl font-bold tracking-tight'}, 'IP 管理'),
+      error ? h('div', {className: 'flex flex-wrap items-center gap-2 rounded-md border p-4', role: 'alert'},
+        h('span', {className: 'text-sm text-destructive'}, error),
+        h(ui.Button, {variant: 'outline', size: 'sm', onClick: refresh}, '重试'),
+      ) : null,
+      data ? h(ui.Tabs, {value: tab, onValueChange: setTab, className: 'w-full'},
+        h('div', {className: 'overflow-x-auto pb-1'},
+          h(ui.TabsList, {'aria-label': 'IP 管理分类'}, Object.entries(sections).map(([key, title]) =>
+            h(ui.Tab, {key, value: key}, title)
+          )),
+        ),
+        Object.keys(sections).map(key =>
+          h(ui.TabContent, {key, value: key},
+            h(SectionTable, {react, ui, tab: key, data, loading, busy, open, run, refresh})
+          )
+        ),
+      ) : loading ? h('div', {role: 'status', className: 'rounded-md border p-6 text-sm text-muted-foreground'}, '正在加载…') : null,
+      dialog ? h(Editor, {
+        react, ui, dialog, busy, error: dialogError, onClose: close,
+        onSave: body => run(dialog.path, dialog.method ?? 'PUT', body, dialog.success),
+      }) : null,
+    );
+  }
+
+  window.yboardIp.Management = Management;
+})();

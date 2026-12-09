@@ -7,9 +7,12 @@ use App\Http\Requests\Admin\PlanSave;
 use App\Models\Order;
 use App\Models\Plan;
 use App\Models\User;
+use App\Services\Plugin\HookManager;
 use Illuminate\Http\Request;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Validation\ValidationException;
 
 class PlanController extends Controller
 {
@@ -30,42 +33,43 @@ class PlanController extends Controller
             ])
             ->get();
 
-        return $this->success($plans);
+        return $this->success(HookManager::filter('admin.plan.fetch', $plans));
     }
 
     public function save(PlanSave $request)
     {
         $params = $request->validated();
-        
-        if ($request->input('id')) {
-            $plan = Plan::find($request->input('id'));
-            if (!$plan) {
-                return $this->fail([400202, '该订阅不存在']);
-            }
-            
-            DB::beginTransaction();
-            try {
-                if ($request->input('force_update')) {
+        $hooks = Arr::pull($params, 'hooks', []);
+        $planId = $request->input('id');
+        try {
+            return DB::transaction(function () use ($request, $params, $hooks, $planId) {
+                $plan = $planId ? Plan::whereKey($planId)->lockForUpdate()->first() : new Plan();
+                if (!$plan) {
+                    return $this->fail([400202, '该订阅不存在']);
+                }
+
+                if ($plan->exists && $request->input('force_update')) {
                     User::where('plan_id', $plan->id)->update([
-                        'group_id' => $params['group_id'],
+                        'group_id' => $params['group_id'] ?? null,
                         'transfer_enable' => $params['transfer_enable'] * 1073741824,
-                        'speed_limit' => $params['speed_limit'],
-                        'device_limit' => $params['device_limit'],
+                        'speed_limit' => $params['speed_limit'] ?? null,
+                        'device_limit' => $params['device_limit'] ?? null,
                     ]);
                 }
-                $plan->update($params);
-                DB::commit();
+
+                if (!$plan->fill($params)->save()) {
+                    throw new \RuntimeException('保存套餐失败');
+                }
+                HookManager::call('admin.plan.saved', [$plan, $hooks]);
+
                 return $this->success(true);
-            } catch (\Exception $e) {
-                DB::rollBack();
-                Log::error($e);
-                return $this->fail([500, '保存失败']);
-            }
+            });
+        } catch (ValidationException $e) {
+            throw $e;
+        } catch (\Exception $e) {
+            Log::error($e);
+            return $this->fail([500, $planId ? '保存失败' : '创建失败']);
         }
-        if (!Plan::create($params)) {
-            return $this->fail([500, '创建失败']);
-        }
-        return $this->success(true);
     }
 
     public function drop(Request $request)

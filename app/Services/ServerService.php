@@ -65,6 +65,7 @@ class ServerService
             ->get()
             ->append(['last_check_at', 'last_push_at', 'online', 'is_online', 'available_status', 'cache_key', 'server_key']);
 
+        $servers = HookManager::filter('server.subscription.candidates', $servers, $user);
         $servers = collect($servers)->map(function ($server) use ($user) {
             // 判断动态端口
             if (str_contains($server->port, '-')) {
@@ -90,12 +91,19 @@ class ServerService
     public static function getAvailableUsers(Server $node)
     {
         $groupIds = $node->group_ids ?? [];
-        if (empty($groupIds)) {
+        $grantedUsers = HookManager::filter('server.users.granted_ids', null, $node);
+        if ($grantedUsers === null && empty($groupIds)) {
             return collect();
         }
-        $users = User::toBase()
-            ->whereIn('group_id', $groupIds)
-            ->whereRaw('u + d < transfer_enable')
+
+        $query = User::toBase();
+        if ($grantedUsers === null) {
+            $query->whereIn('group_id', $groupIds);
+        } else {
+            $query->whereIn('id', $grantedUsers);
+        }
+
+        $users = $query->whereRaw('u + d < transfer_enable')
             ->where(function ($query) {
                 $query->where('expired_at', '>=', time())
                     ->orWhere('expired_at', NULL);
