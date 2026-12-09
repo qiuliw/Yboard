@@ -15,6 +15,7 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 class SupportAttachments
 {
     public const MAX_PER_MESSAGE = 5;
+    private const TABLE = 'lemon_support_chat_attachments';
 
     public function upload(User $user, array $files): array
     {
@@ -36,7 +37,7 @@ class SupportAttachments
                         'file_size' => $file->getSize(),
                         'path' => $path,
                     ];
-                    $attachment->id = DB::table('lemon_support_attachments')->insertGetId((array) $attachment);
+                    $attachment->id = DB::table(self::TABLE)->insertGetId((array) $attachment);
 
                     return $this->present($attachment);
                 }, $files);
@@ -49,7 +50,7 @@ class SupportAttachments
 
     public function availableFor(User $user, array $ids): Collection
     {
-        $attachments = DB::table('lemon_support_attachments')
+        $attachments = DB::table(self::TABLE)
             ->where('user_id', $user->id)
             ->whereNull('message_id')
             ->whereIn('id', $ids)
@@ -64,18 +65,25 @@ class SupportAttachments
         return $attachments;
     }
 
-    public function ticketBody(string $content, Collection $attachments): string
+    public function attachTo(int $messageId, Collection $attachments): void
     {
-        if ($attachments->isEmpty()) {
-            return $content;
+        if ($attachments->isNotEmpty()) {
+            DB::table(self::TABLE)->whereIn('id', $attachments->pluck('id'))->update(['message_id' => $messageId]);
         }
+    }
 
+    public function forMessages(Collection $ids): Collection
+    {
+        return DB::table(self::TABLE)->whereIn('message_id', $ids)->orderBy('id')->get()->groupBy('message_id');
+    }
+
+    public function telegramLinks(int $messageId): array
+    {
+        $attachments = DB::table(self::TABLE)->where('message_id', $messageId)->orderBy('id')->get();
         $base = rtrim((string) (admin_setting('app_url') ?: config('app.url')), '/');
-        $links = $attachments->map(static fn ($attachment) => '附件：' . $base . URL::temporarySignedRoute(
+        return $attachments->map(static fn ($attachment) => '附件：' . $base . URL::temporarySignedRoute(
             'lemon-support.shared-file', now()->addDay(), ['id' => $attachment->id], absolute: false
-        ));
-
-        return implode("\n", array_filter([$content, $links->implode("\n")], fn ($line) => $line !== ''));
+        ))->all();
     }
 
     public function present(object $attachment): array
@@ -92,7 +100,7 @@ class SupportAttachments
 
     public function find(int $id, ?User $user): object
     {
-        $query = DB::table('lemon_support_attachments')->where('id', $id);
+        $query = DB::table(self::TABLE)->where('id', $id);
         $attachment = $user
             ? $query->where('user_id', $user->id)->first()
             : $query->whereNotNull('message_id')->first();

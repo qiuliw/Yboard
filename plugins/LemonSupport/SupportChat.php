@@ -2,15 +2,12 @@
 
 namespace Plugin\LemonSupport;
 
-use App\Models\Ticket;
-use App\Models\TicketMessage;
 use App\Models\User;
-use App\Services\Plugin\HookManager;
-use App\Services\TicketService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
@@ -19,7 +16,7 @@ class SupportChat
     public const BASE_PATH = '/api/v1/lemon-support';
     public const REPLY_CHANNEL = 'lemon-support:reply';
 
-    public function __construct(private TicketService $tickets, private SupportAttachments $attachments)
+    public function __construct(private SupportAttachments $attachments)
     {
     }
 
@@ -27,17 +24,14 @@ class SupportChat
     {
         $query = $this->messages($user);
         $total = (clone $query)->count();
-        $messages = $query->orderByDesc('v2_ticket_message.id')->offset($offset)->limit($limit)->get();
+        $messages = $query->latest('id')->offset($offset)->limit($limit)->get();
 
-        return ['items' => $this->presentMessages($user, $messages), 'total' => $total];
+        return ['items' => $this->presentMessages($messages), 'total' => $total];
     }
 
     public function unread(User $user): int
     {
-        return $this->messages($user)
-            ->where('v2_ticket_message.user_id', '<>', $user->id)
-            ->whereNotIn('v2_ticket_message.id', DB::table('lemon_support_message_state')->where('is_read', true)->select('message_id'))
-            ->count();
+        return $this->messages($user)->whereNotNull('agent_id')->where('is_read', false)->count();
     }
 
     public function markRead(User $user, array $input): array
@@ -47,16 +41,9 @@ class SupportChat
             'message_ids.*' => ['required', 'integer', 'min:1'],
         ]);
 
-        $ids = $this->messages($user)->whereIn('v2_ticket_message.id', $values['message_ids'])
-            ->where('v2_ticket_message.user_id', '<>', $user->id)
-            ->pluck('v2_ticket_message.id');
-
-        if ($ids->isNotEmpty()) {
-            DB::table('lemon_support_message_state')->upsert(
-                $ids->map(fn ($id) => ['message_id' => $id, 'is_read' => true])->all(),
-                ['message_id'], ['is_read']
-            );
-        }
+        $messages = $this->messages($user)->whereIn('id', $values['message_ids'])->whereNotNull('agent_id');
+        $ids = $messages->pluck('id');
+        $messages->update(['is_read' => true]);
 
         return $ids->map(fn ($id) => (int) $id)->all();
     }
@@ -75,83 +62,76 @@ class SupportChat
             throw ValidationException::withMessages(['content' => '请输入消息或选择附件。']);
         }
 
-        [$ticket, $message, $event] = DB::transaction(function () use ($user, $content, $attachmentIds) {
-            User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
+        $message = DB::transaction(function () use ($user, $content, $attachmentIds) {
             $attachments = $this->attachments->availableFor($user, $attachmentIds);
-            $body = $this->attachments->ticketBody($content, $attachments);
+            $message = SupportMessage::create(['user_id' => $user->id, 'content' => $content, 'is_read' => true]);
+            $this->attachments->attachTo($message->id, $attachments);
 
-            $ticket = Ticket::where('user_id', $user->id)
-                ->where('status', Ticket::STATUS_OPENING)->latest('id')->lockForUpdate()->first();
-            if ($ticket) {
-                if ((int) admin_setting('ticket_must_wait_reply', 0)
-                    && (int) $ticket->messages()->latest('id')->value('user_id') === (int) $user->id) {
-                    abort(409, __('Please wait for the technical enginneer to reply'));
-                }
-                $message = $this->tickets->reply($ticket, $body, $user->id);
-                abort_if($message === false, 500, '消息保存失败。');
-                $event = 'ticket.reply.user.after';
-            } else {
-                $ticket = $this->tickets->createTicket($user->id, 'Lemon 客服', 1, $body);
-                $message = $ticket->messages()->orderByDesc('id')->firstOrFail();
-                $event = 'ticket.create.after';
-            }
-
-            if ($attachments->isNotEmpty()) {
-                DB::table('lemon_support_message_state')->insert(['message_id' => $message->id, 'content' => $content]);
-                DB::table('lemon_support_attachments')->whereIn('id', $attachmentIds)->update(['message_id' => $message->id]);
-            }
-
-            return [$ticket, $message, $event];
+            return $message;
         }, 3);
 
         try {
-            HookManager::call($event, $ticket);
+            app(SupportTelegram::class)->notify($message);
         } catch (\Throwable $failure) {
-            Log::warning('Lemon support ticket notification failed.', ['ticket_id' => $ticket->id, 'exception' => $failure::class]);
+            Log::warning('Lemon support notification failed.', ['message_id' => $message->id, 'exception' => $failure::class]);
         }
 
-        return $this->presentMessages($user, collect([$message]))[0];
+        return $this->presentMessages(collect([$message]))[0];
     }
 
-    public function agentMessage(Ticket $ticket, TicketMessage $message): array
+    public function receiveReply(SupportMessage $source, User $agent, int $chatId, int $telegramId, string $content): void
     {
-        return $this->messagePayload($message, (int) $ticket->user_id, null, []);
+        $reply = SupportMessage::firstOrCreate([
+            'telegram_chat_id' => $chatId,
+            'telegram_message_id' => $telegramId,
+        ], [
+            'user_id' => $source->user_id,
+            'agent_id' => $agent->id,
+            'content' => $content,
+        ]);
+
+        if (!$reply->wasRecentlyCreated) {
+            return;
+        }
+
+        try {
+            Redis::publish(self::REPLY_CHANNEL, json_encode([
+                'user_id' => (int) $reply->user_id,
+                'message' => $this->messagePayload($reply, []),
+            ], JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE));
+        } catch (\Throwable $failure) {
+            Log::warning('Lemon support reply could not be pushed.', ['message_id' => $reply->id, 'exception' => $failure::class]);
+        }
     }
 
     private function messages(User $user): Builder
     {
-        return TicketMessage::query()->whereHas('ticket', fn (Builder $query) => $query->where('user_id', $user->id));
+        return SupportMessage::where('user_id', $user->id);
     }
 
-    private function presentMessages(User $user, Collection $messages): array
+    private function presentMessages(Collection $messages): array
     {
         if ($messages->isEmpty()) {
             return [];
         }
 
-        $ids = $messages->pluck('id');
-        $states = DB::table('lemon_support_message_state')->whereIn('message_id', $ids)->get()->keyBy('message_id');
-        $attachments = DB::table('lemon_support_attachments')->whereIn('message_id', $ids)->orderBy('id')->get()->groupBy('message_id');
+        $attachments = $this->attachments->forMessages($messages->pluck('id'));
 
-        return $messages->map(fn (TicketMessage $message) => $this->messagePayload(
+        return $messages->map(fn (SupportMessage $message) => $this->messagePayload(
             $message,
-            (int) $user->id,
-            $states->get($message->id),
             $attachments->get($message->id, collect())->map($this->attachments->present(...))->all(),
         ))->all();
     }
 
-    private function messagePayload(TicketMessage $message, int $ownerId, ?object $state, array $attachments): array
+    private function messagePayload(SupportMessage $message, array $attachments): array
     {
-        $isUser = (int) $message->user_id === $ownerId;
-
         return [
             'id' => (int) $message->id,
-            'content' => $state->content ?? $message->message,
-            'sender_type' => $isUser ? 'user' : 'agent',
+            'content' => $message->content,
+            'sender_type' => $message->agent_id === null ? 'user' : 'agent',
             'message_type' => $attachments === [] ? 'text' : 'image',
-            'created_at' => gmdate(DATE_ATOM, (int) $message->created_at),
-            'read' => $isUser || (bool) ($state->is_read ?? false),
+            'created_at' => $message->created_at->toIso8601String(),
+            'read' => (bool) $message->is_read,
             'attachments' => $attachments,
         ];
     }

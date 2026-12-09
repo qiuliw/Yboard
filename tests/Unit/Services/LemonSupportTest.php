@@ -7,6 +7,7 @@ use App\Models\Plugin;
 use App\Models\Ticket;
 use App\Models\User;
 use App\Services\Plugin\PluginManager;
+use App\Services\TelegramService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Http;
@@ -15,7 +16,11 @@ use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
+use Plugin\LemonSupport\Jobs\SendSupportNotification;
+use Plugin\LemonSupport\SupportAttachments;
 use Plugin\LemonSupport\SupportChat;
+use Plugin\LemonSupport\SupportMessage;
+use Plugin\LemonSupport\SupportTelegram;
 use Tests\TestCase;
 
 class LemonSupportTest extends TestCase
@@ -33,7 +38,7 @@ class LemonSupportTest extends TestCase
         $this->app->forgetInstance(PluginManager::class);
     }
 
-    public function test_lemon_reuses_a_web_ticket_and_receives_the_existing_telegram_reply(): void
+    public function test_lemon_and_web_tickets_use_the_same_bot_but_separate_message_history(): void
     {
         Queue::fake();
         Http::fake(['https://api.telegram.org/*' => Http::response(['ok' => true])]);
@@ -41,6 +46,7 @@ class LemonSupportTest extends TestCase
         Plugin::create(['code' => 'telegram', 'name' => 'Telegram Bot 集成', 'version' => '1.0.1', 'is_enabled' => true]);
         $user = $this->user();
         $staff = $this->user(['is_staff' => true, 'telegram_id' => 123456789]);
+        $otherStaff = $this->user(['is_staff' => true, 'telegram_id' => 123456790]);
         Sanctum::actingAs($user);
 
         $this->postJson('/api/v1/user/ticket/save', [
@@ -48,33 +54,38 @@ class LemonSupportTest extends TestCase
         ])->assertOk();
         $ticket = Ticket::where('user_id', $user->id)->sole();
 
-        $this->postJson(SupportChat::BASE_PATH . '/messages/', ['content' => 'Follow-up from Lemon'])
-            ->assertCreated()->assertJsonPath('sender_type', 'user')->assertJsonPath('read', true);
+        $text = 'Lemon message referring to 工单ID: ' . $ticket->id;
+        $messageId = $this->postJson(SupportChat::BASE_PATH . '/messages/', ['content' => $text])
+            ->assertCreated()->assertJsonPath('sender_type', 'user')->assertJsonPath('read', true)->json('id');
         $this->assertSame(1, Ticket::where('user_id', $user->id)->count());
-        $this->assertSame(2, $ticket->messages()->count());
+        $this->assertSame(1, $ticket->messages()->count());
         Queue::assertPushed(SendTelegramJob::class, 2);
+        Queue::assertPushed(SendSupportNotification::class, 2);
+
+        $notice = Queue::pushed(SendSupportNotification::class, fn ($job) => $job->chatId === $staff->telegram_id)->sole();
+        $notice->handle(app(SupportTelegram::class), app(TelegramService::class));
+        $sent = Http::recorded(fn ($request) => str_contains($request->url(), '/sendMessage'))->last()[0];
+        parse_str(parse_url($sent->url(), PHP_URL_QUERY), $query);
+        $reference = $query['text'];
+        $this->assertStringStartsWith("Lemon 在线客服 #{$messageId}.", $reference);
+        $this->assertStringContainsString($text, $reference);
 
         Redis::shouldReceive('publish')->once()->withArgs(function (string $channel, string $data) use ($user) {
             $payload = json_decode($data, true);
             return $channel === SupportChat::REPLY_CHANNEL && $payload['user_id'] === $user->id
                 && $payload['message']['sender_type'] === 'agent' && $payload['message']['content'] === 'Reply from Telegram';
         });
-        $this->postJson('/api/v1/guest/telegram/webhook?access_token=' . md5('fixture-bot-token'), [
-            'message' => [
-                'message_id' => 10,
-                'chat' => ['id' => $staff->telegram_id, 'type' => 'private'],
-                'text' => 'Reply from Telegram',
-                'reply_to_message' => ['text' => "📮 工单提醒 #{$ticket->id}"],
-            ],
-        ])->assertSuccessful();
+        $this->telegramReply($otherStaff->telegram_id, 10, $reference, 'Wrong staff chat');
+        $this->telegramReply($staff->telegram_id, 10, $reference, 'Reply from Telegram');
+        $this->telegramReply($staff->telegram_id, 10, $reference, 'Reply from Telegram');
+        $this->assertSame(1, $ticket->messages()->count());
 
-        $reply = $ticket->messages()->latest('id')->firstOrFail();
-        $this->getJson(SupportChat::BASE_PATH . '/messages/?limit=2&offset=1')->assertOk()
-            ->assertJsonPath('total', 3)->assertJsonCount(2, 'items')
-            ->assertJsonPath('items.0.content', 'Follow-up from Lemon')
-            ->assertJsonPath('items.1.content', 'First message on the website');
+        $reply = SupportMessage::whereNotNull('agent_id')->sole();
+        $this->getJson(SupportChat::BASE_PATH . '/messages/?limit=1&offset=1')->assertOk()
+            ->assertJsonPath('total', 2)->assertJsonCount(1, 'items')->assertJsonPath('items.0.content', $text);
+        $this->telegramReply($staff->telegram_id, 11, "📮 工单提醒 #{$ticket->id}", 'Separate reply to the web ticket');
         $this->getJson('/api/v1/user/ticket/fetch?id=' . $ticket->id)->assertOk()
-            ->assertJsonPath('data.message.2.message', 'Reply from Telegram');
+            ->assertJsonPath('data.message.1.message', 'Separate reply to the web ticket');
         $this->get(SupportChat::BASE_PATH . '/messages/unread')->assertOk()->assertContent('1');
 
         Sanctum::actingAs($this->user());
@@ -107,16 +118,15 @@ class LemonSupportTest extends TestCase
         ])->assertUnprocessable();
 
         Sanctum::actingAs($owner);
-        $this->postJson(SupportChat::BASE_PATH . '/files/send-with-attachment', [
+        $messageId = $this->postJson(SupportChat::BASE_PATH . '/files/send-with-attachment', [
             'content' => 'Screenshot', 'attachment_ids' => [$attachment['id']],
         ])->assertCreated()->assertJsonPath('content', 'Screenshot')
-            ->assertJsonPath('attachments.0.file_url', $attachment['file_url']);
+            ->assertJsonPath('attachments.0.file_url', $attachment['file_url'])->json('id');
         $this->get(SupportChat::BASE_PATH . $attachment['file_url'])->assertOk()->assertStreamedContent($photo);
         $this->get(SupportChat::BASE_PATH . '/files/shared/' . $attachment['id'])->assertForbidden();
 
-        $ticket = Ticket::where('user_id', $owner->id)->sole();
-        $body = $ticket->messages()->sole()->message;
-        preg_match('~https?://[^\s]+~', $body, $matches);
+        $link = app(SupportAttachments::class)->telegramLinks($messageId)[0];
+        preg_match('~https?://[^\s]+~', $link, $matches);
         $uri = parse_url($matches[0]);
         Sanctum::actingAs($this->user());
         $this->get($uri['path'] . '?' . $uri['query'])->assertOk()->assertStreamedContent($photo);
@@ -124,18 +134,27 @@ class LemonSupportTest extends TestCase
         $this->get($uri['path'] . '?' . $uri['query'])->assertForbidden();
     }
 
-    public function test_lemon_creates_the_next_native_ticket_after_the_previous_one_closes(): void
+    public function test_lemon_chat_has_no_ticket_lifecycle_or_reply_wait(): void
     {
         $user = $this->user();
         Sanctum::actingAs($user);
-        $this->postJson(SupportChat::BASE_PATH . '/messages/', ['content' => 'First ticket'])->assertCreated();
-        $ticket = Ticket::where('user_id', $user->id)->sole();
-        $this->postJson('/api/v1/user/ticket/close', ['id' => $ticket->id])->assertOk();
-
+        admin_setting(['ticket_must_wait_reply' => 1]);
+        $this->postJson(SupportChat::BASE_PATH . '/messages/', ['content' => 'First question'])->assertCreated();
         $this->postJson(SupportChat::BASE_PATH . '/messages/', ['content' => 'Another question'])->assertCreated();
-        $this->assertSame(Ticket::STATUS_CLOSED, $ticket->refresh()->status);
-        $this->assertSame(2, Ticket::where('user_id', $user->id)->count());
+        $this->assertDatabaseMissing('v2_ticket', ['user_id' => $user->id]);
         $this->getJson(SupportChat::BASE_PATH . '/messages/')->assertOk()->assertJsonPath('total', 2);
+    }
+
+    private function telegramReply(int $chatId, int $messageId, string $reference, string $text): void
+    {
+        $this->postJson('/api/v1/guest/telegram/webhook?access_token=' . md5('fixture-bot-token'), [
+            'message' => [
+                'message_id' => $messageId,
+                'chat' => ['id' => $chatId, 'type' => 'private'],
+                'text' => $text,
+                'reply_to_message' => ['text' => $reference],
+            ],
+        ])->assertSuccessful();
     }
 
     private function user(array $attributes = []): User
