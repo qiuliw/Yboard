@@ -1,0 +1,51 @@
+{
+    "name": "会话策略",
+    "code": "real_name",
+    "version": "0.1.0",
+    "description": "管理实名认证、同一证件可绑定的账户数量和登录会话上限",
+    "author": "Yboard",
+    "type": "feature",
+    "require": {
+        "xboard": ">=1.0.0"
+    },
+    "config": {
+        "account_limit": {
+            "type": "number",
+            "default": 1,
+            "label": "同一证件可绑账户数"
+        },
+        "login_session_limit": {
+            "type": "number",
+            "default": 0,
+            "label": "单个账号登录会话上限",
+            "description": "0 表示不限制"
+        },
+        "enabled": {
+            "type": "boolean",
+            "default": false,
+            "label": "启用实名认证",
+            "description": "开启后用户可在客户端完成支付宝实名认证"
+        },
+        "app_id": {
+            "type": "string",
+            "default": "",
+            "label": "支付宝 AppId"
+        },
+        "private_key": {
+            "type": "text",
+            "default": "",
+            "label": "应用私钥"
+        },
+        "public_key": {
+            "type": "text",
+            "default": "",
+            "label": "支付宝公钥"
+        },
+        "redirect_uri": {
+            "type": "string",
+            "default": "",
+            "label": "认证回调 URL",
+            "description": "默认使用面板 /api/v1/guest/realName/callback"
+        }
+    }
+}
