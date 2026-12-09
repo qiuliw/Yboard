@@ -6,11 +6,14 @@ use App\Models\Server;
 use App\Models\ServerMachine;
 use App\Services\DeviceStateService;
 use App\Services\NodeRegistry;
+use App\Services\Plugin\HookManager;
+use App\Services\Plugin\PluginManager;
 use App\Services\ServerService;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Redis;
 use Workerman\Connection\TcpConnection;
+use Workerman\Protocols\Http\Request;
 use Workerman\Timer;
 use Workerman\Worker;
 
@@ -24,6 +27,9 @@ class NodeWorker
     private const HEARTBEAT_TTL = 30;
 
     private Worker $worker;
+
+    /** @var array<string, WebSocketProtocol> */
+    private array $protocols = [];
 
     private array $handlers = [
         'pong' => [NodeEventHandlers::class, 'handlePong'],
@@ -68,6 +74,12 @@ class NodeWorker
     public function onWorkerStart(Worker $worker): void
     {
         Log::info("[WS] Worker started, pid={$worker->id}");
+        try {
+            app(PluginManager::class)->initializeEnabledPlugins();
+            $this->protocols = HookManager::filter('websocket.protocols', []);
+        } catch (\Throwable $failure) {
+            Log::warning('[WS] Plugin protocols could not be loaded.', ['exception' => $failure::class]);
+        }
         $this->subscribeRedis();
         $this->setupTimers();
     }
@@ -138,7 +150,7 @@ class NodeWorker
         $queryString = '';
         if (is_string($httpMessage)) {
             $queryString = parse_url($httpMessage, PHP_URL_QUERY) ?? '';
-        } elseif ($httpMessage instanceof \Workerman\Protocols\Http\Request) {
+        } elseif ($httpMessage instanceof Request) {
             $queryString = $httpMessage->queryString();
         }
 
@@ -146,6 +158,13 @@ class NodeWorker
 
         if (isset($conn->authTimer)) {
             Timer::del($conn->authTimer);
+        }
+
+        $protocol = $httpMessage instanceof Request ? ($this->protocols[$httpMessage->path()] ?? null) : null;
+        if ($protocol instanceof WebSocketProtocol) {
+            $conn->context->protocol = $protocol;
+            $protocol->onOpen($conn);
+            return;
         }
 
         // 判断认证模式
@@ -262,6 +281,11 @@ class NodeWorker
 
     public function onMessage(TcpConnection $conn, $data): void
     {
+        if (isset($conn->context->protocol)) {
+            $conn->context->protocol->onMessage($conn, $data);
+            return;
+        }
+
         $msg = json_decode($data, true);
         if (!is_array($msg)) {
             return;
@@ -299,6 +323,11 @@ class NodeWorker
 
     public function onClose(TcpConnection $conn): void
     {
+        if (isset($conn->context->protocol)) {
+            $conn->context->protocol->onClose($conn);
+            return;
+        }
+
         $service = app(DeviceStateService::class);
 
         // 机器模式：清理所有关联节点
@@ -364,8 +393,23 @@ class NodeWorker
 
         $prefix = config('database.redis.options.prefix', '');
         $channel = $prefix . 'node:push';
+        $subscriptions = [];
+        foreach ($this->protocols as $protocol) {
+            foreach ($protocol->subscriptions() as $topic => $callback) {
+                $subscriptions[$prefix . $topic] = $callback;
+            }
+        }
 
-        $redis->subscribe([$channel], function ($chan, $message) {
+        $redis->subscribe([$channel, ...array_keys($subscriptions)], function ($chan, $message) use ($subscriptions) {
+            if (isset($subscriptions[$chan])) {
+                try {
+                    $subscriptions[$chan]($message);
+                } catch (\Throwable $failure) {
+                    Log::warning('[WS] Plugin message delivery failed.', ['exception' => $failure::class]);
+                }
+                return;
+            }
+
             $payload = json_decode($message, true);
             if (!is_array($payload)) {
                 return;

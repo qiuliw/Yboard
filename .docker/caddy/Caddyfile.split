@@ -15,7 +15,7 @@
 }
 
 :7001 {
-	@ws path /ws
+	@ws path /ws /api/v1/lemon-support/ws
 	reverse_proxy @ws ws-server:8076
 
 	reverse_proxy web:7001 {

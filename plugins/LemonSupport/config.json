@@ -1,0 +1,11 @@
+{
+    "name": "Lemon 客服适配",
+    "code": "lemon_support",
+    "version": "0.1.0",
+    "description": "将 Lemon 原生在线客服接入面板工单和现有 Telegram Bot",
+    "author": "Yboard",
+    "type": "feature",
+    "require": {
+        "xboard": ">=1.0.0"
+    }
+}
