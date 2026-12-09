@@ -19,7 +19,7 @@
 }
 
 :{$CADDY_LISTEN_PORT:7001} {
-	@ws path /ws
+	@ws path /ws /api/v1/lemon-support/ws
 	reverse_proxy @ws 127.0.0.1:{$WS_PORT:8076}
 
 	reverse_proxy 127.0.0.1:{$OCTANE_INTERNAL_PORT:7002} {
