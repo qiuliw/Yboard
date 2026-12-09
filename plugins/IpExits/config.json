@@ -1,0 +1,11 @@
+{
+    "name": "IP 管理",
+    "code": "ip_exits",
+    "version": "0.7.0",
+    "description": "管理套餐的独享 IP 履约策略、供应商采购与库存",
+    "author": "Yboard",
+    "type": "feature",
+    "require": {
+        "xboard": ">=1.0.0"
+    }
+}

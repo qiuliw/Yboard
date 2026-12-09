@@ -86,7 +86,7 @@ class PluginManager
             $pluginFile = $this->getPluginPath($pluginCode) . '/Plugin.php';
             if (!File::exists($pluginFile)) {
                 Log::warning("Plugin class file not found: {$pluginFile}");
-                Plugin::query()->where('code', $pluginCode)->delete();
+                // An upgrade migration may still need the installed plugin's settings.
                 return null;
             }
             require_once $pluginFile;

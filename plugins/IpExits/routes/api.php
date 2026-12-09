@@ -1,0 +1,23 @@
+<?php
+
+use Illuminate\Support\Facades\Route;
+use Plugin\IpExits\Controllers\AdminPageController;
+use Plugin\IpExits\Controllers\FulfillmentController;
+use Plugin\IpExits\Controllers\FulfillmentPolicyController;
+use Plugin\IpExits\Controllers\LatencyController;
+use Plugin\IpExits\Controllers\ProcurementController;
+
+Route::prefix('api/v1/ip-exits')->middleware(['admin', 'log'])->group(function () {
+    Route::get('/admin-data', [AdminPageController::class, 'data']);
+    Route::get('/policies', [FulfillmentPolicyController::class, 'index']);
+    Route::put('/policies', [FulfillmentPolicyController::class, 'save']);
+    Route::delete('/policies/{policyId}', [FulfillmentPolicyController::class, 'delete']);
+    Route::post('/fulfillment/jobs/{jobId}/retry', [FulfillmentController::class, 'retry']);
+    Route::post('/fulfillment/jobs/{jobId}/provision', [FulfillmentController::class, 'provision']);
+    Route::put('/providers', [ProcurementController::class, 'saveProvider']);
+    Route::post('/providers/{providerId}/sync', [ProcurementController::class, 'syncProvider']);
+    Route::post('/requests/{requestId}/purchase', [ProcurementController::class, 'purchase']);
+    Route::post('/requests/{requestId}/purchase/resolve', [ProcurementController::class, 'resolvePurchase']);
+});
+
+Route::get('/api/v1/user/ip-route-latencies', [LatencyController::class, 'routeLatencies'])->middleware('user');

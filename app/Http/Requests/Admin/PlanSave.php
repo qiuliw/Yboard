@@ -3,6 +3,7 @@
 namespace App\Http\Requests\Admin;
 
 use App\Models\Plan;
+use App\Services\Plugin\HookManager;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Contracts\Validation\Validator;
 use Illuminate\Http\Exceptions\HttpResponseException;
@@ -22,7 +23,7 @@ class PlanSave extends FormRequest
      */
     public function rules(): array
     {
-        return [
+        return HookManager::filter('admin.plan.save.rules', [
             'id' => 'nullable|integer',
             'name' => 'required|string|max:255',
             'content' => 'nullable|string',
@@ -35,7 +36,7 @@ class PlanSave extends FormRequest
             'device_limit' => 'integer|nullable|min:0',
             'capacity_limit' => 'integer|nullable|min:0',
             'tags' => 'array|nullable',
-        ];
+        ]);
     }
 
     /**

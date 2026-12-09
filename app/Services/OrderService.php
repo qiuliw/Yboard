@@ -68,6 +68,7 @@ class OrderService
         $planService = new PlanService($plan);
 
         $planService->validatePurchase($user, $period);
+
         HookManager::call('order.create.before', [$user, $plan, $period, $couponCode]);
 
         return DB::transaction(function () use ($user, $plan, $period, $couponCode, $userService) {
@@ -160,6 +161,8 @@ class OrderService
             if (!$order->save()) {
                 throw new \RuntimeException('订单信息保存失败');
             }
+
+            HookManager::call('order.open.completed', $order);
 
             return $order;
         });
