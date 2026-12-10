@@ -32,6 +32,12 @@
             "label": "实名通过后发放试用",
             "description": "开启后，面板配置的试用套餐和时长在首次实名通过时生效。"
         },
+        "require_purchase_verification": {
+            "type": "boolean",
+            "default": false,
+            "label": "购买套餐需实名认证",
+            "description": "共享和独享套餐使用相同的下单实名要求。"
+        },
         "app_id": {
             "type": "string",
             "default": "",

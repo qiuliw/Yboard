@@ -2,11 +2,13 @@
 
 namespace Plugin\RealName;
 
+use App\Exceptions\ApiException;
 use App\Models\User;
 use App\Services\Plugin\AbstractPlugin;
 use App\Services\UserService;
 use Laravel\Sanctum\Sanctum;
 use Plugin\RealName\Models\AccountSession;
+use Plugin\RealName\Models\Identity;
 
 class Plugin extends AbstractPlugin
 {
@@ -15,9 +17,21 @@ class Plugin extends AbstractPlugin
         Sanctum::usePersonalAccessTokenModel(AccountSession::class);
         $this->filter('guest_comm_config', [$this, 'injectRealNameConfig']);
 
+        if ($this->getConfig('enabled', false) && $this->getConfig('require_purchase_verification', false)) {
+            $this->listen('order.create.before', $this->requireVerifiedBuyer(...));
+        }
+
         if ($this->getConfig('enabled', false) && $this->getConfig('trial_on_verification', false)) {
             $this->filter('user.trial.on_registration', fn (bool $enabled): bool => false);
             $this->listen('real_name.verified', fn (User $user) => app(UserService::class)->grantTryOutPlan($user));
+        }
+    }
+
+    private function requireVerifiedBuyer(array $purchase): void
+    {
+        [$user] = $purchase;
+        if (!Identity::query()->whereKey($user->id)->exists()) {
+            throw new ApiException('请先完成实名认证再购买套餐', 403, ['reason' => 'real_name_required']);
         }
     }
 
