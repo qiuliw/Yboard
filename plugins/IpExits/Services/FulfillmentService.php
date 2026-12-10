@@ -2,6 +2,7 @@
 
 namespace Plugin\IpExits\Services;
 
+use App\Exceptions\ApiException;
 use App\Models\Order;
 use App\Models\Plan;
 use App\Models\Server;
@@ -16,6 +17,36 @@ use Plugin\IpExits\Models\PlanOption;
 
 class FulfillmentService
 {
+    public function reserveOrder(Order $order): void
+    {
+        if ($order->period === Plan::PERIOD_RESET_TRAFFIC) {
+            return;
+        }
+
+        $policy = PlanOption::find($order->plan_id)?->fulfillmentPolicy;
+        if ($policy?->mode !== FulfillmentPolicy::AUTOMATIC) {
+            return;
+        }
+
+        // Order creation holds this transaction open until the reservation is committed.
+        $template = Server::query()->lockForUpdate()->find($policy->server_id);
+        if (!$template || DB::table('ip_exit_links')->where('node_id', $template->id)->exists()) {
+            throw new ApiException('独享 IP 暂不可购买，请稍后再试', 409);
+        }
+
+        $job = $this->jobAttributes($order, 'awaiting_payment');
+        DB::table('ip_fulfillment_jobs')->insert($job);
+        if (!$this->reservePorts($this->jobForUpdate($job['id']), $template)) {
+            throw new ApiException('该独享 IP 暂无可用入口，请稍后再试', 409);
+        }
+    }
+
+    public function releaseUnpaidOrder(Order $order): void
+    {
+        DB::table('ip_fulfillment_jobs')->where('order_id', $order->id)
+            ->where('status', 'awaiting_payment')->delete();
+    }
+
     public function queuePaidOrder(Order $order): void
     {
         if (!$order->paid_at || $order->period === Plan::PERIOD_RESET_TRAFFIC) {
@@ -27,15 +58,9 @@ class FulfillmentService
             return;
         }
 
-        DB::table('ip_fulfillment_jobs')->insertOrIgnore([
-            'id' => (string) Str::uuid(),
-            'order_id' => $order->id,
-            'user_id' => $order->user_id,
-            'plan_id' => $order->plan_id,
-            'status' => 'pending',
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
+        DB::table('ip_fulfillment_jobs')->insertOrIgnore($this->jobAttributes($order, 'pending'));
+        DB::table('ip_fulfillment_jobs')->where('order_id', $order->id)
+            ->where('status', 'awaiting_payment')->update(['status' => 'pending', 'updated_at' => now()]);
 
         $request = DB::table('ip_requests')->where('order_id', $order->id)->first();
         if ($request) {
@@ -61,6 +86,19 @@ class FulfillmentService
             'created_at' => now(),
             'updated_at' => now(),
         ]);
+    }
+
+    private function jobAttributes(Order $order, string $status): array
+    {
+        return [
+            'id' => (string) Str::uuid(),
+            'order_id' => $order->id,
+            'user_id' => $order->user_id,
+            'plan_id' => $order->plan_id,
+            'status' => $status,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ];
     }
 
     public function sweep(): void

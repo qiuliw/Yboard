@@ -76,13 +76,15 @@ class ClientController extends Controller
         $serversFiltered = $this->addPrefixToServerName($serversFiltered);
 
         // Instantiate the protocol class with filtered servers and client info
-        $protocolInstance = app()->make($protocolClassName, [
+        $protocolParameters = [
             'user' => $user,
             'servers' => $serversFiltered,
             'clientName' => $clientInfo['name'] ?? null,
             'clientVersion' => $clientInfo['version'] ?? null,
             'userAgent' => $clientInfo['flag'] ?? null
-        ]);
+        ];
+        $protocolInstance = app()->make($protocolClassName, $protocolParameters);
+        $protocolInstance = HookManager::filter('client.subscribe.protocol', $protocolInstance, $protocolParameters);
 
         return $protocolInstance->handle();
     }
