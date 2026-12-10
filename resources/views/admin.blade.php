@@ -16,7 +16,7 @@
   </script>
   @if($ipFulfillmentEnabled ?? false)
     <script src="/assets/yboard/ip-exits-admin.js?v=8"></script>
-    <script src="/assets/yboard/ip-exits-management.js?v=11"></script>
+    <script src="/assets/yboard/ip-exits-management.js?v=12"></script>
   @endif
   @php
     $manifestPath = public_path('assets/admin/manifest.json');
