@@ -1,0 +1,15 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@import '@fontsource-variable/inter';
+
+@theme {
+  --color-card: #fff;
+  --color-card-foreground: #14182a;
+  --color-popover: #fff;
+  --color-popover-foreground: #14182a;
+  --color-foreground: #14182a;
+  --color-muted: #f3f6fc;
+  --color-muted-foreground: #5b6478;
+  --color-accent: #eef4ff;
+  --color-accent-foreground: #1e4fd6;
+}

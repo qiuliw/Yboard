@@ -19,7 +19,10 @@ use Illuminate\Support\Facades\File;
 */
 
 
-Route::get('/', function (Request $request) {
+Route::view('/', 'public-site', ['download' => false]);
+Route::view('/download', 'public-site', ['download' => true]);
+
+Route::get('/panel', function (Request $request) {
     if (admin_setting('app_url') && admin_setting('safe_mode_enable', 0)) {
         $requestHost = $request->getHost();
         $configHost = parse_url(admin_setting('app_url'), PHP_URL_HOST);

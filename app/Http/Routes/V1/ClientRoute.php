@@ -9,6 +9,8 @@ class ClientRoute
 {
     public function map(Registrar $router)
     {
+        $router->get('/check-update', [AppController::class, 'checkUpdate']);
+
         $router->group([
             'prefix' => 'client',
             'middleware' => 'client'

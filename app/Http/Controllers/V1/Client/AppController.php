@@ -11,6 +11,36 @@ use Symfony\Component\Yaml\Yaml;
 
 class AppController extends Controller
 {
+    public function checkUpdate(Request $request)
+    {
+        $platform = $request->query('platform');
+        $current = $request->query('version');
+        $latest = '';
+        $downloadUrl = '';
+
+        if (in_array($platform, ['windows', 'macos', 'android'], true)) {
+            $version = admin_setting($platform . '_version', '');
+            $url = admin_setting($platform . '_download_url', '');
+            if (is_string($url) && str_starts_with($url, '/') && !str_starts_with($url, '//')) {
+                $url = url($url);
+            }
+            if (is_string($version) && is_string($url) && filter_var($url, FILTER_VALIDATE_URL)
+                && in_array(parse_url($url, PHP_URL_SCHEME), ['https', 'http'], true)) {
+                $latest = trim($version);
+                $downloadUrl = $latest !== '' ? $url : '';
+            }
+        }
+
+        return response()->json([
+            'latest_version' => $latest,
+            'download_url' => $downloadUrl,
+            'update_available' => $latest !== '' && (!is_string($current) || $current === ''
+                || version_compare(ltrim($latest, 'vV'), ltrim($current, 'vV'), '>')),
+            'release_notes' => '',
+            'force_update' => false,
+        ]);
+    }
+
     public function getConfig(Request $request)
     {
         $servers = [];

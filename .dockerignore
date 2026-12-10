@@ -1,4 +1,5 @@
 /node_modules
+/resources/public-site/node_modules
 /config/v2board.php
 /public/hot
 /public/storage
