@@ -15,14 +15,18 @@ import { siteMessages, type SiteLocale } from './locales';
 import { PublicSite } from './public-site';
 
 const platforms = [
-  { id: 'windows', name: 'Windows', icon: IconBrandWindows },
-  { id: 'macos', name: 'macOS', icon: IconBrandApple },
-  { id: 'android', name: 'Android', icon: IconBrandAndroid },
-  { id: 'linux', name: 'Linux', icon: IconBrandUbuntu }
+  { id: 'windows', name: 'Windows x64', platform: 'windows', icon: IconBrandWindows },
+  { id: 'windows-arm64', name: 'Windows ARM64', platform: 'windows', arch: 'arm64', icon: IconBrandWindows },
+  { id: 'macos', name: 'macOS', platform: 'macos', icon: IconBrandApple },
+  { id: 'macos-arm64', name: 'macOS Apple Silicon', platform: 'macos', arch: 'arm64', icon: IconBrandApple },
+  { id: 'android', name: 'Android', platform: 'android', icon: IconBrandAndroid },
+  { id: 'linux', name: 'Linux', platform: 'linux', icon: IconBrandUbuntu }
 ] as const;
 
-async function loadRelease(platform: (typeof platforms)[number]['id'], signal: AbortSignal) {
-  const response = await fetch(`/api/v1/check-update?platform=${platform}`, {
+async function loadRelease(target: (typeof platforms)[number], signal: AbortSignal) {
+  const query = new URLSearchParams({ platform: target.platform });
+  if ('arch' in target) query.set('arch', target.arch);
+  const response = await fetch(`/api/v1/check-update?${query}`, {
     signal: AbortSignal.any([signal, AbortSignal.timeout(6000)])
   });
   if (!response.ok) throw new Error('Release lookup failed');
@@ -45,9 +49,9 @@ function ClientDownloads({
   const { common, home, download: copy } = siteMessages[locale];
   const hash = useLocation({ select: (location) => location.hash });
   const releases = useQueries({
-    queries: platforms.map(({ id }) => ({
-      queryKey: ['client-release', id],
-      queryFn: ({ signal }) => loadRelease(id, signal),
+    queries: platforms.map((target) => ({
+      queryKey: ['client-release', target.id],
+      queryFn: ({ signal }) => loadRelease(target, signal),
       retry: false
     }))
   });

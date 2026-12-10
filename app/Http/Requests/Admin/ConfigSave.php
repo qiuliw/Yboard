@@ -77,8 +77,13 @@ class ConfigSave extends FormRequest
         // app
         'windows_version' => '',
         'windows_download_url' => '',
+        'windows_arm64_version' => '',
+        'windows_arm64_download_url' => '',
         'macos_version' => '',
         'macos_download_url' => '',
+        'macos_arm64_version' => '',
+        'macos_arm64_download_url' => '',
+        'client_release_notes' => '',
         'android_version' => '',
         'android_download_url' => '',
         // safe

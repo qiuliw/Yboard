@@ -164,8 +164,13 @@ class ConfigController extends Controller
             'app' => [
                 'windows_version' => admin_setting('windows_version', ''),
                 'windows_download_url' => admin_setting('windows_download_url', ''),
+                'windows_arm64_version' => admin_setting('windows_arm64_version', ''),
+                'windows_arm64_download_url' => admin_setting('windows_arm64_download_url', ''),
                 'macos_version' => admin_setting('macos_version', ''),
                 'macos_download_url' => admin_setting('macos_download_url', ''),
+                'macos_arm64_version' => admin_setting('macos_arm64_version', ''),
+                'macos_arm64_download_url' => admin_setting('macos_arm64_download_url', ''),
+                'client_release_notes' => admin_setting('client_release_notes', ''),
                 'android_version' => admin_setting('android_version', ''),
                 'android_download_url' => admin_setting('android_download_url', '')
             ],

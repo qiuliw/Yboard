@@ -19,8 +19,12 @@ class AppController extends Controller
         $downloadUrl = '';
 
         if (in_array($platform, ['windows', 'macos', 'android'], true)) {
-            $version = admin_setting($platform . '_version', '');
-            $url = admin_setting($platform . '_download_url', '');
+            $release = $platform;
+            if (in_array($platform, ['windows', 'macos'], true) && $request->query('arch') === 'arm64') {
+                $release .= '_arm64';
+            }
+            $version = admin_setting($release . '_version', '');
+            $url = admin_setting($release . '_download_url', '');
             if (is_string($url) && str_starts_with($url, '/') && !str_starts_with($url, '//')) {
                 $url = url($url);
             }
@@ -36,7 +40,7 @@ class AppController extends Controller
             'download_url' => $downloadUrl,
             'update_available' => $latest !== '' && (!is_string($current) || $current === ''
                 || version_compare(ltrim($latest, 'vV'), ltrim($current, 'vV'), '>')),
-            'release_notes' => '',
+            'release_notes' => $latest !== '' ? (string) admin_setting('client_release_notes', '') : '',
             'force_update' => false,
         ]);
     }
