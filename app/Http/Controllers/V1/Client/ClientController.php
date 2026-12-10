@@ -86,7 +86,12 @@ class ClientController extends Controller
         $protocolInstance = app()->make($protocolClassName, $protocolParameters);
         $protocolInstance = HookManager::filter('client.subscribe.protocol', $protocolInstance, $protocolParameters);
 
-        return $protocolInstance->handle();
+        return HookManager::filter(
+            'client.subscribe.response',
+            $protocolInstance->handle(),
+            $protocolInstance,
+            $protocolParameters,
+        );
     }
 
     /**
