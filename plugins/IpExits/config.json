@@ -7,5 +7,13 @@
     "type": "feature",
     "require": {
         "xboard": ">=1.0.0"
+    },
+    "config": {
+        "require_real_name": {
+            "type": "boolean",
+            "default": false,
+            "label": "独享 IP 购买需实名认证",
+            "description": "只检查绑定 IP 管理策略的套餐，使用会话策略的实名认证结果。"
+        }
     }
 }

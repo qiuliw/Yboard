@@ -96,7 +96,13 @@ class DedicatedIpFulfillmentTest extends TestCase
         ]);
 
         $order = $this->createOrder($buyer, $plan, 'month_price');
-        $this->assertDatabaseMissing('ip_fulfillment_jobs', ['order_id' => $order->id]);
+        if ($manual) {
+            $this->assertDatabaseMissing('ip_fulfillment_jobs', ['order_id' => $order->id]);
+        } else {
+            $this->assertDatabaseHas('ip_fulfillment_jobs', [
+                'order_id' => $order->id, 'status' => 'awaiting_payment', 'ingress_port' => 18511,
+            ]);
+        }
         $this->assertDatabaseMissing('ip_requests', ['order_id' => $order->id]);
         Http::assertNothingSent();
 

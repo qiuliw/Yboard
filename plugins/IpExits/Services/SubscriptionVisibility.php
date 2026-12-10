@@ -4,11 +4,23 @@ namespace Plugin\IpExits\Services;
 
 use App\Models\Server;
 use App\Models\User;
+use App\Protocols\ClashMeta;
+use App\Support\AbstractProtocol;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
 class SubscriptionVisibility
 {
+    public function protocol(AbstractProtocol $protocol, array $parameters): AbstractProtocol
+    {
+        if ($protocol::class === 'Plugin\XsideExits\ManagedClashMeta'
+            && collect($parameters['servers'])->contains(fn ($server) => in_array('yboard-exclusive', $server['tags'] ?? [], true))) {
+            return new ClashMeta(...$parameters);
+        }
+
+        return $protocol;
+    }
+
     public function servers(Collection $servers, User $user): Collection
     {
         $managed = DB::table('ip_exit_links')->pluck('node_id');
