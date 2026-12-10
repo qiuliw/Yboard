@@ -14,6 +14,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Plugin\IpExits\Controllers\AdminPageController;
 use Plugin\IpExits\Controllers\FulfillmentController;
 use Plugin\IpExits\Models\FulfillmentPolicy;
 use Plugin\IpExits\Models\PlanOption;
@@ -31,11 +32,16 @@ class DedicatedIpFulfillmentTest extends TestCase
             'ordinary node' => [false, false],
             'automatic policy with a machine' => [true, false],
             'manual policy' => [false, true],
+            'successful purchase with unavailable credit lookup' => [false, false, true],
         ];
     }
 
     #[DataProvider('templateMachineBindings')]
-    public function test_payment_purchase_assignment_and_expiration_share_one_authorization(bool $hasMachine, bool $manual): void
+    public function test_payment_purchase_assignment_and_expiration_share_one_authorization(
+        bool $hasMachine,
+        bool $manual,
+        bool $creditUnavailable = false,
+    ): void
     {
         config(['app.key' => 'base64:' . base64_encode(random_bytes(32))]);
         Http::preventStrayRequests();
@@ -110,13 +116,18 @@ class DedicatedIpFulfillmentTest extends TestCase
         $this->payOrder($other, $regularOrder);
         $this->assertDatabaseMissing('ip_fulfillment_jobs', ['order_id' => $regularOrder->id]);
 
-        Http::fake(['https://api.wanzihk.com/api/N1/OpenApiPurchase' => Http::response([
-            'Code' => 1000, 'NodeInfos' => [[
-                'proxy_id' => 101, 'proxy_address' => '192.0.2.10', 'port' => 1080,
-                'username' => 'fixture', 'password' => 'fixture', 'country_code' => 'US',
-                'city_name' => 'Seattle', 'proxy_status' => 1, 'expired_at_unix' => now()->addDays(30)->timestamp,
-            ]],
-        ])]);
+        Http::fake([
+            'https://api.wanzihk.com/api/N1/OpenApiCredit' => Http::sequence()
+                ->push(['Code' => 1000, 'Data' => ['Limit' => 4, 'Used' => 56]])
+                ->push(['Code' => 1000, 'Data' => ['Limit' => 1.5, 'Used' => 58.5]], $creditUnavailable ? 503 : 200),
+            'https://api.wanzihk.com/api/N1/OpenApiPurchase' => Http::response([
+                'Code' => 1000, 'NodeInfos' => [[
+                    'proxy_id' => 101, 'proxy_address' => '192.0.2.10', 'port' => 1080,
+                    'username' => 'fixture', 'password' => 'fixture', 'country_code' => 'US',
+                    'city_name' => 'Seattle', 'proxy_status' => 1, 'expired_at_unix' => now()->addDays(30)->timestamp,
+                ]],
+            ]),
+        ]);
 
         $this->payOrder($buyer, $order);
         Http::assertNothingSent();
@@ -145,8 +156,21 @@ class DedicatedIpFulfillmentTest extends TestCase
         $service->sweep();
         $this->assertDatabaseCount('ip_jobs', 1);
         $this->assertDatabaseHas('ip_jobs', ['provider_id' => $providerId, 'status' => 'succeeded']);
-        Http::assertSentCount(1);
-        Http::assertSent(fn ($request) => $request['UserId'] === 'fixture'
+        $operation = json_decode(DB::table('ip_jobs')->value('operation'), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame('broadcast', $operation['product']);
+        $this->assertSame('policy-use', $operation['business']);
+        $snapshots = $operation['channel_metadata']['credit_snapshots'];
+        $this->assertSame('USD', $snapshots['before']['currency']);
+        $this->assertSame(400, $snapshots['before']['balance_cents']);
+        $this->assertSame(5600, $snapshots['before']['used_cents']);
+        $this->assertSame($creditUnavailable ? null : 150, $snapshots['after']['balance_cents'] ?? null);
+        $this->assertSame($creditUnavailable ? null : 5850, $snapshots['after']['used_cents'] ?? null);
+        $this->assertNotEmpty($snapshots['after']['captured_at']);
+        $requests = app(AdminPageController::class)->data()->getData(true)['data']['requests'];
+        $this->assertSame($snapshots, collect($requests)->firstWhere('trade_no', $order->trade_no)['purchase']['channel_metadata']['credit_snapshots']);
+        Http::assertSentCount(3);
+        Http::assertSent(fn ($request) => str_ends_with($request->url(), '/OpenApiPurchase')
+            && $request['UserId'] === 'fixture'
             && $request['city_name'] === 'Seattle'
             && $request['TimePeriod'] === 12
             && $request['proxies_type'] === 'Broadcast'
@@ -173,7 +197,7 @@ class DedicatedIpFulfillmentTest extends TestCase
         $resetOrder = $this->createOrder($buyer->refresh(), $plan, 'reset_price');
         $this->payOrder($buyer, $resetOrder);
         $this->assertDatabaseMissing('ip_fulfillment_jobs', ['order_id' => $resetOrder->id]);
-        Http::assertSentCount(1);
+        Http::assertSentCount(3);
 
         DB::table('ip_exit_links')->update(['expires_at' => now()->subMinute()]);
         $this->assertEmpty(\App\Services\ServerService::getAvailableUsers($owned));

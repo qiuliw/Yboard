@@ -6,6 +6,7 @@ use App\Models\Order;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Plugin\IpExits\Models\FulfillmentPolicy;
 
@@ -71,9 +72,13 @@ class ProcurementService
             return $job;
         }
 
+        $client = WanzihkClient::fromProvider($provider);
+        $channelMetadata = ['credit_snapshots' => ['before' => $this->creditSnapshot($client, $job)]];
+        $this->saveChannelMetadata($job, $channelMetadata);
+
         try {
             $providerId = $provider->id;
-            $nodes = WanzihkClient::fromProvider($provider)->purchase(
+            $nodes = $client->purchase(
                 $purchase['product'], $purchase['business'], $purchase['city'], (int) $purchase['days']
             );
             if (count($nodes) !== 1) {
@@ -98,9 +103,33 @@ class ProcurementService
                 'updated_at' => now(),
             ]);
             throw new \RuntimeException('采购结果需核对，请勿重复付款或采购', previous: $e);
+        } finally {
+            $channelMetadata['credit_snapshots']['after'] = $this->creditSnapshot($client, $job);
+            $this->saveChannelMetadata($job, $channelMetadata);
         }
 
         return $job;
+    }
+
+    private function creditSnapshot(WanzihkClient $client, string $job): array
+    {
+        try {
+            $credit = $client->credit();
+        } catch (\Throwable $e) {
+            Log::warning('IP procurement channel credit lookup failed', ['job_id' => $job, 'error_type' => $e::class]);
+            $credit = [];
+        }
+
+        return $credit + ['captured_at' => now()->toIso8601String()];
+    }
+
+    private function saveChannelMetadata(string $job, array $metadata): void
+    {
+        try {
+            DB::table('ip_jobs')->where('id', $job)->update(['operation->channel_metadata' => $metadata]);
+        } catch (\Throwable $e) {
+            Log::warning('Could not save IP procurement channel metadata', ['job_id' => $job, 'error_type' => $e::class]);
+        }
     }
 
     public function resolve(string $requestId, string $resourceId): void

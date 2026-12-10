@@ -32,7 +32,12 @@ class AdminPageController extends Controller
             ->get(['job.id', 'job.order_id', 'panel_order.trade_no', 'job.status', 'job.last_error',
                 'plan.name as plan_name', 'request.resource_id', 'request.policy_id']);
         $purchaseJobs = DB::table('ip_jobs')->whereIn('request_id', $requests->pluck('id'))
-            ->orderByDesc('created_at')->get(['request_id', 'status', 'provider_id'])->unique('request_id')->keyBy('request_id');
+            ->orderByDesc('created_at')->get(['request_id', 'status', 'provider_id', 'operation'])->unique('request_id')->keyBy('request_id');
+        foreach ($purchaseJobs as $purchase) {
+            $operation = json_decode($purchase->operation ?? '{}', true);
+            $purchase->channel_metadata = $operation['channel_metadata'] ?? null;
+            unset($purchase->operation);
+        }
         $policyById = $policies->keyBy('id');
         $providerById = $providers->keyBy('id');
         foreach ($requests as $request) {

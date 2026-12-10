@@ -107,6 +107,12 @@
           description: `订单 ${requestNumber(item)} · ${item.provider_name} · ${item.purchase_city} · ${item.purchase_days} 天`,
           path: endpoint('/requests', item.id, '/purchase'), method: 'POST', submitLabel: '确认采购', success: '采购完成',
         };
+      case 'purchase-details':
+        return {
+          title: '采购详情',
+          description: [requestNumber(item), item.provider_name].filter(Boolean).join(' · '),
+          creditSnapshots: item.purchase.channel_metadata.credit_snapshots,
+        };
       case 'resolve':
         return {
           title: '关联原采购', description: '选择已向供应商核对的本单出口。',
@@ -183,7 +189,32 @@
       )));
   }
 
-  function describeTable(tab, data, open, run, {edit, remove, more, badge}) {
+  function PurchaseDetails({react, ui, dialog, onClose}) {
+    const h = react.createElement;
+    return h(ui.Dialog, {open: true, onOpenChange: opened => { if (!opened) onClose(); }},
+      h(ui.DialogPanel, {title: dialog.title, description: dialog.description, showFooter: false},
+        h('h3', {className: 'text-sm font-medium'}, '渠道附加信息'),
+        h('div', {className: 'grid gap-4 sm:grid-cols-2'},
+          [['before', '采购前'], ['after', '采购后']].map(([phase, title]) => {
+            const snapshot = dialog.creditSnapshots[phase];
+            if (!snapshot) return null;
+            const amount = snapshot.currency && new Intl.NumberFormat('zh-CN', {style: 'currency', currency: snapshot.currency});
+            return h('section', {key: phase, className: 'space-y-1.5'},
+              h('h4', {className: 'font-medium'}, title),
+              h('p', {className: 'text-xs text-muted-foreground'}, new Date(snapshot.captured_at).toLocaleString('zh-CN')),
+              amount ? h('dl', {className: 'grid grid-cols-2 gap-x-2 gap-y-1'},
+                h('dt', null, '余额'), h('dd', {className: 'tabular-nums'}, amount.format(snapshot.balance_cents / 100)),
+                h('dt', null, '累计消费'), h('dd', {className: 'tabular-nums'}, amount.format(snapshot.used_cents / 100)),
+              ) : h('p', {className: 'text-muted-foreground'}, '采集失败'),
+            );
+          }),
+        ),
+        h('div', {className: 'flex justify-end'}, h(ui.Button, {variant: 'outline', size: 'sm', onClick: onClose}, '关闭')),
+      ),
+    );
+  }
+
+  function describeTable(tab, data, open, run, {edit, remove, more, badge, details}) {
     const cell = (name, get, filter = get) => ({name, get, filter});
     const actions = get => ({name: '操作', get, actions: true});
     const state = item => states[item.status] ?? item.status;
@@ -236,7 +267,12 @@
             cell('采购供应商', item => item.provider_name ?? '待配置'),
             cell('地区', item => region({country: item.purchase_country, city: item.purchase_city})),
             cell('状态', showStatus, state),
-            cell('采购结果', item => item.purchase ? (states[item.purchase.status] ?? item.purchase.status) : '—'),
+            cell('采购结果', item => {
+              const status = item.purchase && state(item.purchase);
+              return item.purchase?.channel_metadata?.credit_snapshots
+                ? details(status, () => open('purchase-details', item))
+                : status;
+            }, item => item.purchase && state(item.purchase)),
             actions(item => {
               if (!item.purchase && !item.resource_id && ['paid', 'fulfilling'].includes(item.status)) {
                 return more('采购', () => open('purchase', item), {
@@ -332,7 +368,11 @@
     }, h(ui.DeleteIcon, {className: 'h-4 w-4 text-muted-foreground hover:text-red-600 dark:hover:text-red-400', 'aria-hidden': true})));
     const more = (label, onSelect, options) => h(ActionMenu, {key: label, react, ui, label, onSelect, busy, ...options});
     const badge = (label, variant = 'secondary') => h(ui.Badge, {variant}, label);
-    const config = describeTable(tab, data, open, run, {edit, remove, more, badge});
+    const details = (label, onClick) => h(ui.Button, {
+      variant: 'link', size: 'sm', className: 'h-auto px-0 underline', onClick, 'aria-haspopup': 'dialog',
+      'aria-label': `${label}，查看采购详情`, title: '查看采购详情',
+    }, label);
+    const config = describeTable(tab, data, open, run, {edit, remove, more, badge, details});
     const columns = config.columns.map(({name, get, filter, actions}) => actions ? {
       id: 'actions',
       size: 80,
@@ -468,7 +508,7 @@
           )
         ),
       ) : loading ? h('div', {role: 'status', className: 'rounded-md border p-6 text-sm text-muted-foreground'}, '正在加载…') : null,
-      dialog ? h(Editor, {
+      dialog?.creditSnapshots ? h(PurchaseDetails, {react, ui, dialog, onClose: close}) : dialog ? h(Editor, {
         react, ui, dialog, busy, error: dialogError, onClose: close,
         onSave: body => run(dialog.path, dialog.method ?? 'PUT', body, dialog.success),
       }) : null,

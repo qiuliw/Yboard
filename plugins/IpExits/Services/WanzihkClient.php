@@ -32,6 +32,17 @@ class WanzihkClient
         ]);
     }
 
+    public function credit(): array
+    {
+        $data = $this->call('OpenApiCredit', [], timeout: 5);
+
+        return [
+            'currency' => 'USD',
+            'balance_cents' => $this->creditCents($data['Limit'] ?? null),
+            'used_cents' => $this->creditCents($data['Used'] ?? null),
+        ];
+    }
+
     public function purchase(string $product, string $business, string $city, int $days, int $count = 1): array
     {
         $response = $this->call('OpenApiPurchase', [
@@ -58,7 +69,7 @@ class WanzihkClient
         return $data['results'];
     }
 
-    private function call(string $endpoint, array $extra, bool $includeEnvelope = false): array
+    private function call(string $endpoint, array $extra, bool $includeEnvelope = false, int $timeout = 25): array
     {
         if ($this->userId === '' || $this->token === '') {
             throw new \RuntimeException('供应商账号未配置');
@@ -69,7 +80,7 @@ class WanzihkClient
             'Token' => $this->token,
         ], $extra);
 
-        $response = Http::timeout(25)
+        $response = Http::timeout($timeout)
             ->post(rtrim($this->base, '/') . '/' . $endpoint, $body);
 
         if (!$response->successful()) {
@@ -86,6 +97,20 @@ class WanzihkClient
         }
 
         return $includeEnvelope ? $json : ($json['Data'] ?? []);
+    }
+
+    private function creditCents(mixed $amount): int
+    {
+        if (!is_numeric($amount)) {
+            throw new \RuntimeException('供应商额度响应不完整');
+        }
+
+        $cents = round((float) $amount * 100);
+        if (!is_finite($cents) || abs($cents) >= PHP_INT_MAX) {
+            throw new \RuntimeException('供应商额度超出有效范围');
+        }
+
+        return (int) $cents;
     }
 
     private function productType(string $product): string
