@@ -36,6 +36,7 @@ class BootstrapController extends PluginController
         }
 
         $config = [
+            'panelType' => 'xboard',
             'panels' => (object) [$provider => array_values($panels)],
             'update' => [['url' => $update, 'description' => 'Yboard Updates']],
         ];
