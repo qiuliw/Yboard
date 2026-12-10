@@ -6,3 +6,6 @@
 !IpExits/**
 !CustomerSupport/
 !CustomerSupport/**
+
+!/ClientBootstrap/
+!/ClientBootstrap/**

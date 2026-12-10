@@ -1,0 +1,41 @@
+{
+    "name": "客户端引导",
+    "code": "client_bootstrap",
+    "version": "1.0.0",
+    "description": "通过公开接口向客户端提供面板、更新和客服入口。",
+    "author": "Yboard",
+    "type": "feature",
+    "require": {
+        "xboard": ">=1.0.0"
+    },
+    "config": {
+        "provider": {
+            "type": "string",
+            "default": "mihomo",
+            "label": "面板组名",
+            "description": "和客户端配置的 provider 一致。"
+        },
+        "panel_urls": {
+            "type": "string",
+            "default": "",
+            "label": "面板地址",
+            "description": "用空格或换行填写多个地址，留空时使用站点地址。"
+        },
+        "update_url": {
+            "type": "string",
+            "default": "",
+            "label": "更新入口",
+            "description": "填写基础地址，客户端会追加 /api/v1/check-update。留空时使用第一个面板地址。"
+        },
+        "support_api_url": {
+            "type": "string",
+            "default": "",
+            "label": "客服 API 地址"
+        },
+        "support_ws_url": {
+            "type": "string",
+            "default": "",
+            "label": "客服 WebSocket 地址"
+        }
+    }
+}
