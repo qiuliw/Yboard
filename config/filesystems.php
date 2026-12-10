@@ -1,6 +1,7 @@
 <?php
 
 return [
+    'client_packages' => env('CLIENT_PACKAGES_DIR', storage_path('app/client-packages')),
 
     /*
     |--------------------------------------------------------------------------

@@ -152,6 +152,8 @@ export const zhCN = {
     platformNav: '选择设备系统',
     installers: '安装包',
     actionLabel: '下载 {platform} 客户端',
+    chooseArchitecture: '选择 {platform} 下载架构',
+    appleSilicon: 'Apple 芯片',
     loading: '正在加载…',
     empty: '暂无可下载的安装包。',
     helpTitle: '安装或连接遇到问题？',

@@ -250,6 +250,9 @@
 .download-status { margin: 0; color: var(--muted); font-size: 15px; line-height: 1.7; }
 .download-card .button { min-height: 44px; margin-top: auto; padding: 9px 15px; font-size: 14px; }
 .download-card .button svg { width: 16px; height: 16px; }
+.download-architecture-menu { min-width: 11rem; }
+.download-architecture-option { min-height: 40px; padding-inline: 10px; justify-content: space-between; cursor: pointer; }
+.download-architecture-option span { color: var(--muted); font-variant-numeric: tabular-nums; }
 .download-help { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-top: 32px; padding: 22px 24px; border: 1px solid #D5E0F5; border-radius: 12px; background: #F5F8FF; }
 .download-help h2 { margin: 0 0 5px; font-size: 18px; font-weight: 650; }
 .download-help p { margin: 0; color: var(--muted); font-size: 14px; }
