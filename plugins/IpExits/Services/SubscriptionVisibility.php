@@ -8,12 +8,15 @@ use App\Protocols\ClashMeta;
 use App\Support\AbstractProtocol;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Symfony\Component\Yaml\Yaml;
 
 class SubscriptionVisibility
 {
+    private const LEGACY_PROTOCOL = 'Plugin\XsideExits\ManagedClashMeta';
+
     public function protocol(AbstractProtocol $protocol, array $parameters): AbstractProtocol
     {
-        if ($protocol::class === 'Plugin\XsideExits\ManagedClashMeta'
+        if ($protocol::class === self::LEGACY_PROTOCOL
             && collect($parameters['servers'])->contains(fn ($server) => in_array('yboard-exclusive', $server['tags'] ?? [], true))) {
             return new ClashMeta(...$parameters);
         }
@@ -21,9 +24,46 @@ class SubscriptionVisibility
         return $protocol;
     }
 
+    public function includeSharedProxies($response, AbstractProtocol $protocol, array $parameters)
+    {
+        $shared = array_values(array_filter(
+            $parameters['servers'],
+            fn ($server) => in_array('yboard-shared', $server['tags'] ?? [], true),
+        ));
+        if ($protocol::class !== self::LEGACY_PROTOCOL || !$shared) {
+            return $response;
+        }
+
+        $config = Yaml::parse($response->getContent());
+        $native = new ClashMeta(...array_replace($parameters, ['servers' => $shared]));
+        $names = array_column($shared, 'name');
+        $present = array_column($config['proxies'] ?? [], 'name');
+        $extra = array_values(array_filter(
+            Yaml::parse($native->handle()->getContent())['proxies'] ?? [],
+            fn ($proxy) => in_array($proxy['name'], $names, true) && !in_array($proxy['name'], $present, true),
+        ));
+        if (!$extra) {
+            return $response;
+        }
+        $config['proxies'] = array_merge($config['proxies'] ?? [], $extra);
+        foreach ($config['proxy-groups'] as &$group) {
+            if (($group['name'] ?? null) === '默认线路') {
+                $group['proxies'] = array_values(array_unique(array_merge($group['proxies'], array_column($extra, 'name'))));
+                break;
+            }
+        }
+        $response->setContent(Yaml::dump($config, 2, 4, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE));
+
+        return $response;
+    }
+
     public function servers(Collection $servers, User $user): Collection
     {
-        $managed = DB::table('ip_exit_links')->pluck('node_id');
+        $managed = DB::table('ip_exit_links as links')
+            ->leftJoin('ip_resources as resources', 'links.resource_id', '=', 'resources.id')
+            ->where(fn ($query) => $query->whereNull('resources.status')->orWhere('resources.status', '<>', 'shared')
+                ->orWhere('links.enabled', false)->orWhere('links.expires_at', '<=', now()))
+            ->pluck('links.node_id');
         if ($managed->isEmpty()) {
             return $servers;
         }
@@ -44,8 +84,16 @@ class SubscriptionVisibility
 
     public function userIds(?array $users, Server $node): ?array
     {
-        if (!DB::table('ip_exit_links')->where('node_id', $node->id)->exists()) {
+        $state = DB::table('ip_exit_links as links')
+            ->leftJoin('ip_resources as resources', 'links.resource_id', '=', 'resources.id')
+            ->where('links.node_id', $node->id)
+            ->first(['resources.status', 'links.enabled', 'links.expires_at']);
+        if (!$state) {
             return $users;
+        }
+        if ($state->status === 'shared') {
+            return $node->enabled && $state->enabled && (!$state->expires_at || strtotime($state->expires_at) > time())
+                ? $users : [];
         }
 
         return $node->enabled ? $this->activeGrants()->where('l.node_id', $node->id)->pluck('g.user_id')->all() : [];

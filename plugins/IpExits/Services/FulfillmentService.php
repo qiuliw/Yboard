@@ -421,7 +421,7 @@ class FulfillmentService
                 DB::table('ip_requests')->where('resource_id', $resourceId)->where('status', 'active')
                     ->update(['status' => 'expired', 'updated_at' => now()]);
                 $node = Server::find($link->node_id);
-                if ($node && in_array('yboard-exclusive', $node->tags ?? [], true)) {
+                if ($node && array_intersect(['yboard-exclusive', 'yboard-shared'], $node->tags ?? [])) {
                     $node->delete();
                     DB::table('ip_fulfillment_jobs')->where('status', 'completed')
                         ->whereIn('order_id', DB::table('ip_subscription_grants')->where('resource_id', $resourceId)->select('order_id'))

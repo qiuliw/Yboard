@@ -16,6 +16,7 @@ class Plugin extends AbstractPlugin
         $this->filter('server.subscription.candidates', $visibility->servers(...));
         $this->filter('server.users.granted_ids', $visibility->userIds(...));
         $this->filter('client.subscribe.protocol', $visibility->protocol(...));
+        $this->filter('client.subscribe.response', $visibility->includeSharedProxies(...));
         $settings = app(PlanFulfillmentSettings::class);
         $this->filter('admin.plan.fetch', $settings->populate(...));
         $this->filter('admin.plan.save.rules', $settings->rules(...));
