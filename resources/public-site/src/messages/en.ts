@@ -159,6 +159,8 @@ export const en: SiteMessages = {
     platformNav: 'Choose an operating system',
     installers: 'Installers',
     actionLabel: 'Download Mili AI for {platform}',
+    chooseArchitecture: 'Choose a {platform} download architecture',
+    appleSilicon: 'Apple Silicon',
     loading: 'Loading…',
     empty: 'No downloads are available right now.',
     helpTitle: 'Having trouble installing or connecting?',

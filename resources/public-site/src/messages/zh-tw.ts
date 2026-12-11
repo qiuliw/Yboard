@@ -145,6 +145,8 @@ export const zhTW: SiteMessages = {
     platformNav: '選擇裝置系統',
     installers: '安裝檔',
     actionLabel: '下載 {platform} 用戶端',
+    chooseArchitecture: '選擇 {platform} 下載架構',
+    appleSilicon: 'Apple 晶片',
     loading: '載入中…',
     empty: '目前沒有可下載的安裝檔。',
     helpTitle: '安裝或連線遇到問題？',

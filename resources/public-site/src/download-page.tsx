@@ -7,23 +7,37 @@ import {
   IconBrandApple,
   IconBrandUbuntu,
   IconBrandWindows,
+  IconChevronDown,
   IconDownload
 } from '@tabler/icons-react';
 import { Card } from '@/components/ui/card';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger
+} from '@/components/ui/dropdown-menu';
 import { siteConfig } from '@/config/site';
 import { siteMessages, type SiteLocale } from './locales';
 import { PublicSite } from './public-site';
 
 const platforms = [
-  { id: 'windows', name: 'Windows x64', platform: 'windows', icon: IconBrandWindows },
-  { id: 'windows-arm64', name: 'Windows ARM64', platform: 'windows', arch: 'arm64', icon: IconBrandWindows },
-  { id: 'macos', name: 'macOS', platform: 'macos', icon: IconBrandApple },
-  { id: 'macos-arm64', name: 'macOS Apple Silicon', platform: 'macos', arch: 'arm64', icon: IconBrandApple },
-  { id: 'android', name: 'Android', platform: 'android', icon: IconBrandAndroid },
-  { id: 'linux', name: 'Linux', platform: 'linux', icon: IconBrandUbuntu }
+  { id: 'windows', name: 'Windows', icon: IconBrandWindows },
+  { id: 'macos', name: 'macOS', icon: IconBrandApple },
+  { id: 'android', name: 'Android', icon: IconBrandAndroid },
+  { id: 'linux', name: 'Linux', icon: IconBrandUbuntu }
 ] as const;
 
-async function loadRelease(target: (typeof platforms)[number], signal: AbortSignal) {
+const targets = [
+  { id: 'windows', label: 'x64', platform: 'windows' },
+  { id: 'windows-arm64', label: 'ARM64', platform: 'windows', arch: 'arm64' },
+  { id: 'macos-arm64', label: 'appleSilicon', platform: 'macos', arch: 'arm64' },
+  { id: 'macos', label: 'Intel', platform: 'macos' },
+  { id: 'android', label: 'ARM64', platform: 'android' },
+  { id: 'linux', label: '', platform: 'linux' }
+] as const;
+
+async function loadRelease(target: (typeof targets)[number], signal: AbortSignal) {
   const query = new URLSearchParams({ platform: target.platform });
   if ('arch' in target) query.set('arch', target.arch);
   const response = await fetch(`/api/v1/check-update?${query}`, {
@@ -49,22 +63,27 @@ function ClientDownloads({
   const { common, home, download: copy } = siteMessages[locale];
   const hash = useLocation({ select: (location) => location.hash });
   const releases = useQueries({
-    queries: platforms.map((target) => ({
+    queries: targets.map((target) => ({
       queryKey: ['client-release', target.id],
       queryFn: ({ signal }) => loadRelease(target, signal),
       retry: false
     }))
   });
-  const downloads = platforms.flatMap((platform, index) => {
-    const release = releases[index].data;
-    return release ? [{ ...platform, release }] : [];
+  const downloads = platforms.flatMap((platform) => {
+    const options = targets.flatMap((target, index) => {
+      const release = releases[index].data;
+      if (target.platform !== platform.id || !release) return [];
+      const label = target.label === 'appleSilicon' ? copy.appleSilicon : target.label;
+      return [{ id: target.id, label, ...release }];
+    });
+    return options.length > 0 ? [{ ...platform, options }] : [];
   });
   const loading = releases.some(({ isPending, isFetching }) => isPending || isFetching);
-  const hasTarget = downloads.some(({ id }) => id === hash);
+  const scrollTarget = downloads.find(({ id, options }) => id === hash || options.some((option) => option.id === hash))?.id;
 
   useEffect(() => {
-    if (hasTarget) document.getElementById(hash)?.scrollIntoView();
-  }, [hash, hasTarget]);
+    if (scrollTarget) document.getElementById(scrollTarget)?.scrollIntoView();
+  }, [scrollTarget]);
 
   return (
     <>
@@ -94,7 +113,7 @@ function ClientDownloads({
         <div className='landing-shell'>
           {downloads.length > 0 ? (
             <div className='download-grid'>
-              {downloads.map(({ id, name, icon: PlatformIcon, release }) => (
+              {downloads.map(({ id, name, icon: PlatformIcon, options }) => (
                 <Card className='download-card' id={id} key={id}>
                   <div className='download-card-title'>
                     <span className='feature-icon'>
@@ -102,14 +121,29 @@ function ClientDownloads({
                     </span>
                     <h2>{name}</h2>
                   </div>
-                  <p className='download-status'>{`${siteConfig.name} ${release.version}`}</p>
-                  <a
-                    href={release.url}
-                    className='button button-primary'
-                    aria-label={copy.actionLabel.replace('{platform}', name)}
-                  >
-                    {home.hero.download} <IconDownload aria-hidden='true' />
-                  </a>
+                  <p className='download-status'>
+                    {[siteConfig.name, options.length === 1 ? options[0].label : '',
+                      options.every(({ version }) => version === options[0].version) ? options[0].version : '']
+                      .filter(Boolean).join(' · ')}
+                  </p>
+                  {options.length > 1 ? (
+                    <DropdownMenu>
+                      <DropdownMenuTrigger className='button button-primary' aria-label={copy.chooseArchitecture.replace('{platform}', name)}>
+                        {home.hero.download} <IconChevronDown aria-hidden='true' />
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent className='download-architecture-menu'>
+                        {options.map(({ id, label, url, version }) => (
+                          <DropdownMenuItem key={id} className='download-architecture-option' render={<a href={url} />}>
+                            {label} <span>{version}</span>
+                          </DropdownMenuItem>
+                        ))}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  ) : (
+                    <a href={options[0].url} className='button button-primary' aria-label={copy.actionLabel.replace('{platform}', name)}>
+                      {home.hero.download} <IconDownload aria-hidden='true' />
+                    </a>
+                  )}
                 </Card>
               ))}
             </div>
