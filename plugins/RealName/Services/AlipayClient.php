@@ -3,6 +3,7 @@
 namespace Plugin\RealName\Services;
 
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
 class AlipayClient
@@ -81,8 +82,10 @@ class AlipayClient
         $params['sign'] = $this->sign($this->canonical($params));
 
         $response = Http::asForm()
+            // Alipay selects the response encoding from the URL query.
+            ->withQueryParameters(['charset' => $params['charset']])
             ->timeout(20)
-            ->post($this->gateway, $params);
+            ->post($this->gateway, array_diff_key($params, ['charset' => true]));
 
         if (!$response->successful()) {
             throw new \RuntimeException('支付宝服务暂不可用');
@@ -99,8 +102,16 @@ class AlipayClient
             throw new \RuntimeException('支付宝请求未成功');
         }
         if (($data['code'] ?? null) !== '10000') {
-            $sub = (string) ($data['sub_code'] ?? 'unknown');
-            throw new AlipayProviderException((string) ($data['code'] ?? 'unknown'), $sub);
+            $safeCode = static fn ($value): string => is_scalar($value) && preg_match('/^[a-zA-Z0-9._-]{1,90}$/D', (string) $value)
+                ? (string) $value : 'unknown';
+            $code = $safeCode($data['code'] ?? null);
+            $subCode = $safeCode($data['sub_code'] ?? null);
+            Log::warning('Alipay real-name request rejected', [
+                'method' => $method,
+                'code' => $code,
+                'sub_code' => $subCode,
+            ]);
+            throw new AlipayProviderException($code, $subCode);
         }
 
         $sign = $payload['sign'] ?? null;
