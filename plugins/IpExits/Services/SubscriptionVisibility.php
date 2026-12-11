@@ -124,6 +124,11 @@ class SubscriptionVisibility
         $rootGroup[$members] = [...$choices, self::EXCLUSIVE];
         if ($selector === 'select') {
             $rootGroup['hidden'] = false;
+            $visible = [$root, $shared, self::EXCLUSIVE];
+            foreach ($groupsByName as $name => &$group) {
+                $group['hidden'] = !in_array($name, $visible, true);
+            }
+            unset($group);
         } else {
             $rootGroup['default'] = $rootGroup[$members][0];
         }
