@@ -35,17 +35,22 @@
     "file": "assets/brand-logo-C8coDkRD.png",
     "src": "src/assets/brand-logo.png"
   },
+  "src/assets/wechat-support.jpg": {
+    "file": "assets/wechat-support-CVN7F6a3.jpg",
+    "src": "src/assets/wechat-support.jpg"
+  },
   "src/main.tsx": {
-    "file": "assets/main-CsBhcuwe.js",
+    "file": "assets/main-A-aYgObR.js",
     "name": "main",
     "src": "src/main.tsx",
     "isEntry": true,
     "css": [
-      "assets/main-BBKM_45N.css"
+      "assets/main-BZDPTmss.css"
     ],
     "assets": [
       "assets/brand-icon-Bwoel54N.png",
       "assets/brand-logo-C8coDkRD.png",
+      "assets/wechat-support-CVN7F6a3.jpg",
       "assets/inter-cyrillic-ext-wght-normal-BOeWTOD4.woff2",
       "assets/inter-cyrillic-wght-normal-DqGufNeO.woff2",
       "assets/inter-greek-ext-wght-normal-DlzME5K_.woff2",

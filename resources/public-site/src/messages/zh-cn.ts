@@ -142,6 +142,10 @@ export const zhCN = {
       faqAction: '查看常见问题',
       faqDescription: '查看连接与排查说明。',
       downloadDescription: '选择系统，获取安装包。',
+      wechat: '微信客服',
+      wechatScan: '用微信扫码添加客服。',
+      wechatQr: '微信客服二维码',
+      closeWechatQr: '关闭微信客服二维码',
       contactDescription: '安装或连接遇到问题时，可以附上设备型号和报错信息。'
     }
   },

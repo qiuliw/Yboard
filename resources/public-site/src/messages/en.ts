@@ -146,6 +146,10 @@ export const en: SiteMessages = {
       faqAction: 'Read the FAQ',
       faqDescription: 'Connection and troubleshooting help.',
       downloadDescription: 'Choose your system and download the installer.',
+      wechat: 'WeChat support',
+      wechatScan: 'Scan with WeChat to add support.',
+      wechatQr: 'WeChat support QR code',
+      closeWechatQr: 'Close the WeChat support QR code',
       contactDescription: 'Include your device model and any error message when asking for help.'
     }
   },

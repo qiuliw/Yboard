@@ -135,6 +135,10 @@ export const zhTW: SiteMessages = {
       faqAction: '查看常見問題',
       faqDescription: '查看連線及疑難排解說明。',
       downloadDescription: '選擇系統，下載安裝檔。',
+      wechat: '微信客服',
+      wechatScan: '用微信掃描 QR Code 加入客服。',
+      wechatQr: '微信客服 QR Code',
+      closeWechatQr: '關閉微信客服 QR Code',
       contactDescription: '安裝或連線遇到問題時，可以附上裝置型號和錯誤訊息。'
     }
   },

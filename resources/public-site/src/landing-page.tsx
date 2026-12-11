@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { Link } from '@tanstack/react-router';
 import {
   IconArrowUpRight,
@@ -9,13 +10,16 @@ import {
   IconDownload,
   IconGlobe,
   IconLock,
+  IconMessageCircle,
   IconRoute,
-  IconSparkles
+  IconSparkles,
+  IconX
 } from '@tabler/icons-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { BrandMark, PublicSite } from './public-site';
 import { siteMessages, type SiteLocale } from './locales';
 import type { SiteMessages } from './messages/zh-cn';
+import wechatSupportUrl from './assets/wechat-support.jpg';
 
 const scenes = [
   {
@@ -140,6 +144,7 @@ function EverydayCard({
 export default function LandingPage({ locale }: { locale: SiteLocale }) {
   const { common, home } = siteMessages[locale];
   const { hero, scenes: sceneCopy, staticIp, features, about, help } = home;
+  const supportDialog = useRef<HTMLDialogElement>(null);
 
   return (
     <PublicSite locale={locale} page='/'>
@@ -335,7 +340,24 @@ export default function LandingPage({ locale }: { locale: SiteLocale }) {
                   </span>
                   <IconChevronRight />
                 </Link>
+                <button type='button' aria-haspopup='dialog' onClick={() => supportDialog.current?.showModal()}>
+                  <IconMessageCircle aria-hidden='true' />
+                  <span>
+                    <strong>{help.wechat}</strong>
+                    <small>{help.wechatScan}</small>
+                  </span>
+                  <IconChevronRight aria-hidden='true' />
+                </button>
               </div>
+              <dialog ref={supportDialog} className='support-qr-dialog' aria-labelledby='support-qr-title'>
+                <form method='dialog'>
+                  <h3 id='support-qr-title'>{help.wechat}</h3>
+                  <button type='submit' aria-label={help.closeWechatQr}>
+                    <IconX aria-hidden='true' />
+                  </button>
+                </form>
+                <img src={wechatSupportUrl} alt={help.wechatQr} width={1074} height={1455} loading='lazy' />
+              </dialog>
             </div>
           </section>
         </>

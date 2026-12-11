@@ -351,6 +351,26 @@
 .support-grid a > svg:last-child { width: 18px; height: 18px; margin-left: auto; color: var(--muted); }
 .support-grid button > svg:last-child { width: 18px; height: 18px; margin-left: auto; color: var(--muted); }
 
+.support-qr-dialog {
+  position: fixed;
+  inset: 0;
+  width: min(23rem, calc(100% - 2rem));
+  max-height: calc(100dvh - 2rem);
+  margin: auto;
+  padding: 1rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  color: var(--ink);
+}
+.support-qr-dialog::backdrop { background: rgb(20 24 42 / 60%); }
+.support-qr-dialog form { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.support-qr-dialog h3 { margin: 0; font-size: 1rem; font-weight: 650; }
+.support-qr-dialog button { display: grid; place-items: center; width: 2.75rem; height: 2.75rem; flex: none; border-radius: 8px; cursor: pointer; }
+.support-qr-dialog button:hover { background: var(--soft); }
+.support-qr-dialog img { display: block; width: 100%; height: auto; max-height: calc(100dvh - 7rem); object-fit: contain; }
+
 
 .landing-footer { background: #fff; }
 .footer-top { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 35px; padding: 58px 0 40px; }
