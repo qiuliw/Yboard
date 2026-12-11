@@ -16,7 +16,6 @@ use Symfony\Component\Yaml\Yaml;
 class SubscriptionVisibility
 {
     private const LEGACY_PROTOCOL = 'Plugin\XsideExits\ManagedClashMeta';
-    private const SHARED = '默认线路';
     private const EXCLUSIVE = '独享 IP';
 
     public function useNativeTemplate(AbstractProtocol $protocol, array $parameters): AbstractProtocol
@@ -50,7 +49,7 @@ class SubscriptionVisibility
                 !in_array($outbound['type'], ['selector', 'urltest', 'direct', 'dns', 'block'], true)), 'tag');
             $names = array_intersect($exclusive, $proxyTags);
             $root = $config['route']['final'] ?? null;
-            $config['outbounds'] = $this->switchGroups($outbounds, $names, $proxyTags, 'tag', 'outbounds', 'selector', $root);
+            $config['outbounds'] = $this->appendExclusiveGroup($outbounds, $names, $proxyTags, 'tag', 'outbounds', 'selector', $root);
 
             return $response->setData($config);
         }
@@ -59,7 +58,7 @@ class SubscriptionVisibility
         $present = array_column($config['proxies'] ?? [], 'name');
         $catchAll = collect($config['rules'] ?? [])->first(fn ($rule) => str_starts_with($rule, 'MATCH,'));
         $root = $catchAll ? explode(',', $catchAll, 2)[1] : null;
-        $config['proxy-groups'] = $this->switchGroups($groups, array_intersect($exclusive, $present), $present, 'name', 'proxies', 'select', $root);
+        $config['proxy-groups'] = $this->appendExclusiveGroup($groups, array_intersect($exclusive, $present), $present, 'name', 'proxies', 'select', $root);
         if ($config['proxy-groups'] !== $groups) {
             $response->setContent(Yaml::dump($config, 2, 4, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE));
         }
@@ -67,7 +66,7 @@ class SubscriptionVisibility
         return $response;
     }
 
-    private function switchGroups(
+    private function appendExclusiveGroup(
         array $groups,
         array $exclusive,
         array $proxyNames,
@@ -85,10 +84,8 @@ class SubscriptionVisibility
             return $groups;
         }
         $root = $rootGroup[$key];
-        $shared = $root === self::SHARED ? '共享线路' : self::SHARED;
         $privateMembers = [...$exclusive, self::EXCLUSIVE];
         $sharedNodes = array_values(array_diff($proxyNames, $exclusive));
-        $sharedMembers = array_values(array_diff($rootGroup[$members] ?? [], $privateMembers));
 
         foreach ($groupsByName as $name => &$group) {
             if ($name === $root || $name === self::EXCLUSIVE || !isset($group[$members])) {
@@ -105,34 +102,12 @@ class SubscriptionVisibility
         }
         unset($group);
 
-        $choices = [];
-        if ($sharedNodes) {
-            if (isset($groupsByName[$shared])) {
-                $choices = array_values(array_unique([$shared, ...$sharedMembers]));
-            } else {
-                $sharedGroup = $rootGroup;
-                $sharedGroup[$key] = $shared;
-                $sharedGroup[$members] = $sharedMembers ?: $sharedNodes;
-                if (isset($sharedGroup['default']) && !in_array($sharedGroup['default'], $sharedGroup[$members], true)) {
-                    unset($sharedGroup['default']);
-                }
-                $groupsByName[$shared] = $sharedGroup;
-                $choices = [$shared];
-            }
-        }
-        $groupsByName[self::EXCLUSIVE] = [$key => self::EXCLUSIVE, 'type' => $selector, $members => array_values(array_unique($exclusive))];
-        $rootGroup[$members] = [...$choices, self::EXCLUSIVE];
-        if ($selector === 'select') {
-            $rootGroup['hidden'] = false;
-            $visible = [$root, $shared, self::EXCLUSIVE];
-            foreach ($groupsByName as $name => &$group) {
-                $group['hidden'] = !in_array($name, $visible, true);
-            }
-            unset($group);
-        } else {
-            $rootGroup['default'] = $rootGroup[$members][0];
+        $rootGroup[$members] = [...array_diff($rootGroup[$members] ?? [], $privateMembers), self::EXCLUSIVE];
+        if (isset($rootGroup['default']) && !in_array($rootGroup['default'], $rootGroup[$members], true)) {
+            unset($rootGroup['default']);
         }
         $groupsByName[$root] = $rootGroup;
+        $groupsByName[self::EXCLUSIVE] = [$key => self::EXCLUSIVE, 'type' => $selector, $members => array_values(array_unique($exclusive))];
 
         return array_values($groupsByName);
     }
