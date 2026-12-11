@@ -346,7 +346,7 @@ class FulfillmentService
         DB::table('ip_fulfillment_jobs')->where('status', 'failed')->whereNotNull('ingress_port')
             ->where(fn ($query) => $query->where('ingress_host', $template->host)
                 ->when($template->machine_id !== null, fn ($query) => $query->orWhere('ingress_machine_id', $template->machine_id)))
-            ->whereNotIn('order_id', DB::table('ip_subscription_grants')->where('status', 'active')->select('order_id'))
+            ->whereNotIn('order_id', DB::table('ip_subscription_grants')->where('status', 'active')->whereNotNull('order_id')->select('order_id'))
             ->update([
                 'ingress_host' => null, 'ingress_port' => null, 'ingress_server_port' => null,
                 'ingress_machine_id' => null, 'updated_at' => now(),
