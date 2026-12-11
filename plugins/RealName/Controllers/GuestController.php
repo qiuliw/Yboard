@@ -3,6 +3,10 @@
 namespace Plugin\RealName\Controllers;
 
 use App\Http\Controllers\Controller;
+use BaconQrCode\Renderer\Image\SvgImageBackEnd;
+use BaconQrCode\Renderer\ImageRenderer;
+use BaconQrCode\Renderer\RendererStyle\RendererStyle;
+use BaconQrCode\Writer;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 use Plugin\RealName\Models\Pending;
@@ -15,12 +19,27 @@ class GuestController extends Controller
     {
         try {
             $pending = $this->resolvePending($request);
+            $mobile = $request->boolean('mobile')
+                || $request->header('Sec-CH-UA-Mobile') === '?1'
+                || preg_match('/Android|iPhone|iPad|iPod|Mobile|AlipayClient/i', $request->userAgent() ?? '') === 1;
+            $headers = ['Cache-Control' => 'private, no-store', 'Referrer-Policy' => 'no-referrer'];
+            if (!$mobile) {
+                $path = '/api/v1/guest/realName/certify';
+                $appUrl = rtrim((string) admin_setting('app_url', ''), '/');
+                $scanUrl = ($appUrl !== '' ? $appUrl . $path : url($path))
+                    . '?' . http_build_query(['state' => $pending->oauth_state, 'mobile' => 1]);
+                $writer = new Writer(new ImageRenderer(new RendererStyle(240), new SvgImageBackEnd()));
+
+                return response()->view('client.real-name-qr', [
+                    'qrCode' => base64_encode($writer->writeString($scanUrl)),
+                ], 200, $headers);
+            }
             $config = RealNameService::pluginConfig();
             $client = AlipayClient::fromPluginConfig($config);
             $returnUrl = $this->callbackUrl($config, $pending->oauth_state);
             $url = $client->certifyUrl($pending->verify_id, $returnUrl);
 
-            return redirect()->away($url);
+            return redirect()->away($url, 302, $headers);
         } catch (\Throwable $e) {
             return $this->htmlPage(false, $e->getMessage());
         }
