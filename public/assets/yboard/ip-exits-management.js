@@ -40,7 +40,7 @@
   const matchingInventory = (data, item) => data.inventory.filter(ip =>
     ip.status === 'available' && ip.provider_id === item.purchase?.provider_id
   );
-  const sharedTemplates = data => data.nodes.filter(node => node.machine_id && !node.enabled);
+  const sharedEntryNodes = data => data.nodes.filter(node => node.machine_id && !node.enabled);
   const endpoint = (prefix, id, suffix = '') => `${prefix}/${encodeURIComponent(id)}${suffix}`;
 
   function describeDialog(type, item, data) {
@@ -53,8 +53,8 @@
           title: item ? '编辑策略' : '新增策略', path: '/policies', success: '策略已保存', columns: 2,
           fields: [
             {name: 'name', label: '策略名称', required: true, maxLength: 128, fullWidth: true},
-            {name: 'server_id', label: '履约节点', options: nodes, required: true, placeholder: '选择普通节点',
-              hint: nodes.length === 0 ? '请先在「节点管理」添加普通节点。' : undefined},
+            {name: 'server_id', label: '绑定入口节点', options: nodes, required: true, placeholder: '选择入口节点',
+              hint: nodes.length === 0 ? '请先在「节点管理」配置入口节点。' : undefined},
             {name: 'mode', label: '开通方式', options: Object.entries(modes), required: true},
             {name: 'procurement', label: '采购设置', type: 'heading'},
             {name: 'provider_id', label: '采购供应商', options: providers, required: true, placeholder: '选择供应商',
@@ -141,11 +141,11 @@
       }
       case 'share-inventory':
         return {
-          title: '加入共享池', description: item.public_ip, path: endpoint('/inventory', item.id, '/share'),
+          title: '加入共享池', description: `出口 IP ${item.public_ip}`, path: endpoint('/inventory', item.id, '/share'),
           method: 'POST', submitLabel: '加入共享池', success: '出口已加入共享池',
           fields: [
-            {name: 'template_id', label: '入口模板', required: true, options: options(sharedTemplates(data)),
-              placeholder: '选择绑定服务器的停用模板'},
+            {name: 'template_id', label: '绑定入口节点', required: true, options: options(sharedEntryNodes(data)),
+              placeholder: '选择入口节点'},
             {name: 'group_id', label: '共享权限组', required: true, options: options(data.sharedGroups), placeholder: '选择共享权限组'},
           ],
           values: {template_id: '', group_id: ''},
@@ -267,7 +267,7 @@
           add: '新增策略', editor: 'policy',
           columns: [
             cell('策略名称', item => item.name),
-            cell('履约节点', item => item.server?.name ?? '待配置'),
+            cell('入口节点', item => item.server?.name ?? '待配置'),
             cell('开通方式', item => modes[item.mode] ?? item.mode),
             cell('采购供应商', item => providers.get(item.provider_id) ?? '待配置'),
             cell('采购地区', region),
@@ -332,7 +332,7 @@
         return {
           add: '采购到库存', editor: 'inventory-purchase',
           columns: [
-            cell('IP 地址', item => item.public_ip),
+            cell('出口 IP', item => item.public_ip),
             cell('供应商', item => providers.get(item.provider_id) ?? '—'),
             cell('外部 ID', item => item.external_id),
             cell('地区', region),
@@ -340,8 +340,8 @@
             cell('共享节点', item => item.node_name),
             cell('到期时间', item => item.expires_at),
             actions(item => item.status === 'available' ? more('加入共享池', () => open('share-inventory', item), {
-              opensDialog: true, disabled: !sharedTemplates(data).length || !data.sharedGroups.length,
-              reason: !sharedTemplates(data).length ? '请先配置绑定服务器的停用入口模板。' : undefined,
+              opensDialog: true, disabled: !sharedEntryNodes(data).length || !data.sharedGroups.length,
+              reason: !sharedEntryNodes(data).length ? '请先配置已绑定服务器的停用入口节点。' : undefined,
             }) : null),
           ],
         };

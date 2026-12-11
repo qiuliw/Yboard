@@ -34,7 +34,7 @@ class FulfillmentPolicyController extends Controller
             'product' => ['required', Rule::in(['native', 'broadcast'])],
             'business' => ['required', 'string', 'max:128'],
         ], [
-            'server_id.exists' => '请选择节点管理里的普通节点',
+            'server_id.exists' => '请选择节点管理里的入口节点',
             'provider_id.exists' => '请选择已启用的供应商',
         ]);
         $data['country'] = isset($data['country']) ? strtoupper($data['country']) : null;
