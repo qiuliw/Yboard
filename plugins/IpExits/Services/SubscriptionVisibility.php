@@ -11,6 +11,7 @@ use App\Protocols\Stash;
 use App\Support\AbstractProtocol;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Symfony\Component\Yaml\Yaml;
 
 class SubscriptionVisibility
@@ -133,6 +134,10 @@ class SubscriptionVisibility
             ->where('enabled', true)->orderBy('sort')->get()
             ->append(['last_check_at', 'last_push_at', 'online', 'is_online', 'available_status', 'cache_key', 'server_key'])
             ->makeHidden(['custom_outbounds', 'custom_routes']);
+
+        foreach ($exclusive as $node) {
+            $node->name = Str::finish(Str::chopStart($node->name, '独享 IP · '), ' · 独享');
+        }
 
         return $shared->concat($exclusive);
     }
