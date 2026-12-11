@@ -191,10 +191,15 @@ class DedicatedIpFulfillmentTest extends TestCase
         $this->assertSame([$buyer->id], \App\Services\ServerService::getAvailableUsers($owned)->pluck('id')->all());
         $subscription = \App\Services\ServerService::getAvailableServers($buyer);
         $this->assertSame([$owned->id], array_column($subscription, 'id'));
+        $this->assertSame('192.0.2.10 · 独享', $subscription[0]['name']);
+        $this->assertSame('独享 IP · 192.0.2.10', $owned->fresh()->name);
         $this->assertArrayNotHasKey('custom_outbounds', $subscription[0]);
         $this->assertEmpty(\App\Services\ServerService::getAvailableServers($other));
         Sanctum::actingAs($buyer);
-        $this->getJson('/api/v1/user/server/fetch')->assertOk()->assertJsonPath('data.0.id', $owned->id);
+        $this->getJson('/api/v1/user/server/fetch')
+            ->assertOk()
+            ->assertJsonPath('data.0.id', $owned->id)
+            ->assertJsonPath('data.0.name', '192.0.2.10 · 独享');
         Sanctum::actingAs($other);
         $this->getJson('/api/v1/user/server/fetch')->assertOk()->assertJsonPath('data', []);
         $resetOrder = $this->createOrder($buyer->refresh(), $plan, 'reset_price');
