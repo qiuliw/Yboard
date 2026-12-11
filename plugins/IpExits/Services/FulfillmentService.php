@@ -6,6 +6,7 @@ use App\Exceptions\ApiException;
 use App\Models\Order;
 use App\Models\Plan;
 use App\Models\Server;
+use App\Models\ServerGroup;
 use App\Models\ServerMachine;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Crypt;
@@ -219,40 +220,83 @@ class FulfillmentService
             $template = $currentTemplate;
 
             $resource = $this->resourceFor($job, $request->resource_id);
-            $endpoint = json_decode(Crypt::decryptString(json_decode($resource->meta, true, flags: JSON_THROW_ON_ERROR)['endpoint']),
-                true, flags: JSON_THROW_ON_ERROR);
-            $server = ['address' => $endpoint['host'], 'port' => $endpoint['port']];
-            if ($endpoint['username'] !== '' || $endpoint['password'] !== '') {
-                $server['users'] = [['user' => $endpoint['username'], 'pass' => $endpoint['password']]];
-            }
-
-            $outbounds = array_values(array_filter($template->custom_outbounds ?? [],
-                fn (array $outbound) => ($outbound['tag'] ?? null) !== 'yboard-egress'));
-            $outbounds[] = [
-                'tag' => 'yboard-egress',
-                'protocol' => 'socks',
-                'settings' => ['servers' => [$server]],
-            ];
-            $routes = array_values(array_filter($template->custom_routes ?? [], fn (array $route) =>
-                array_diff(array_keys($route), ['type', 'network', 'outboundTag', 'balancerTag']) !== []
-            ));
-            $routes[] = ['type' => 'field', 'network' => 'tcp,udp', 'outboundTag' => 'yboard-egress'];
-
-            $node = new Server();
-            $node->forceFill($template->only([
-                'type', 'host', 'protocol_settings', 'cert_config', 'machine_id', 'rate', 'rate_time_enable',
-                'rate_time_ranges', 'route_ids',
-            ]));
-            $node->forceFill([
-                'name' => '独享 IP · ' . $resource->public_ip,
-                'port' => (string) $ports[0],
-                'server_port' => $ports[1],
-                'tags' => array_values(array_unique([...($template->tags ?? []), 'yboard-exclusive'])),
-                'custom_outbounds' => $outbounds,
-                'custom_routes' => $routes,
-            ]);
+            $node = $this->exitNode($template, $resource, $ports, '独享 IP', 'yboard-exclusive');
             $this->activate($job, $resource, $node);
         }, 3);
+    }
+
+    public function shareInventory(string $resourceId, int $templateId, int $groupId): int
+    {
+        return DB::transaction(function () use ($resourceId, $templateId, $groupId) {
+            $template = Server::whereKey($templateId)->lockForUpdate()->first();
+            if (!$template || $template->enabled || !$template->machine_id
+                || DB::table('ip_exit_links')->where('node_id', $templateId)->exists()) {
+                throw new \RuntimeException('请选择绑定服务器且已停用的入口模板');
+            }
+            if (!$this->lockMachine($template)?->is_active) {
+                throw new \RuntimeException('入口模板绑定的服务器未启用');
+            }
+            $this->releaseFailedPorts($template);
+            $pool = $this->portPool($template);
+            $ports = $pool ? $this->freePorts($pool, ...$this->usedPorts($template)) : null;
+            if (!$ports) {
+                throw new \RuntimeException('入口模板没有可用端口');
+            }
+            if (!ServerGroup::whereKey($groupId)->lockForUpdate()->first()) {
+                throw new \RuntimeException('共享权限组不存在');
+            }
+
+            $resource = DB::table('ip_resources')->where('id', $resourceId)->lockForUpdate()->first();
+            if (!$resource || $resource->status !== 'available' || $resource->user_id || $resource->purchase_request_id
+                || !$resource->expires_at || Carbon::parse($resource->expires_at)->isPast()
+                || DB::table('ip_exit_links')->where('resource_id', $resourceId)->exists()) {
+                throw new \RuntimeException('出口已分配、已到期或不可用');
+            }
+
+            $node = $this->exitNode($template, $resource, $ports, '共享 IP', 'yboard-shared');
+            $node->forceFill(['show' => true, 'enabled' => true, 'group_ids' => [(string) $groupId]])->save();
+            DB::table('ip_exit_links')->insert([
+                'resource_id' => $resourceId, 'node_id' => $node->id, 'revision' => 1,
+                'enabled' => true, 'expires_at' => $resource->expires_at, 'created_at' => now(), 'updated_at' => now(),
+            ]);
+            DB::table('ip_resources')->where('id', $resourceId)->update(['status' => 'shared', 'updated_at' => now()]);
+
+            return $node->id;
+        }, 3);
+    }
+
+    private function exitNode(Server $template, object $resource, array $ports, string $label, string $tag): Server
+    {
+        $endpoint = json_decode(Crypt::decryptString(json_decode($resource->meta, true, flags: JSON_THROW_ON_ERROR)['endpoint']),
+            true, flags: JSON_THROW_ON_ERROR);
+        $server = ['address' => $endpoint['host'], 'port' => $endpoint['port']];
+        if ($endpoint['username'] !== '' || $endpoint['password'] !== '') {
+            $server['users'] = [['user' => $endpoint['username'], 'pass' => $endpoint['password']]];
+        }
+
+        $outbounds = array_values(array_filter($template->custom_outbounds ?? [],
+            fn (array $outbound) => ($outbound['tag'] ?? null) !== 'yboard-egress'));
+        $outbounds[] = [
+            'tag' => 'yboard-egress',
+            'protocol' => 'socks',
+            'settings' => ['servers' => [$server]],
+        ];
+        $routes = array_values(array_filter($template->custom_routes ?? [], fn (array $route) =>
+            array_diff(array_keys($route), ['type', 'network', 'outboundTag', 'balancerTag']) !== []
+        ));
+        $routes[] = ['type' => 'field', 'network' => 'tcp,udp', 'outboundTag' => 'yboard-egress'];
+
+        return (new Server())->forceFill($template->only([
+            'type', 'host', 'protocol_settings', 'cert_config', 'machine_id', 'rate', 'rate_time_enable',
+            'rate_time_ranges', 'route_ids',
+        ]) + [
+            'name' => $label . ' · ' . $resource->public_ip,
+            'port' => (string) $ports[0],
+            'server_port' => $ports[1],
+            'tags' => [...array_values(array_diff($template->tags ?? [], ['yboard-exclusive', 'yboard-shared'])), $tag],
+            'custom_outbounds' => $outbounds,
+            'custom_routes' => $routes,
+        ]);
     }
 
     private function activate(object $job, object $resource, Server $node): void
@@ -327,30 +371,23 @@ class FulfillmentService
         return $job;
     }
 
-    private function lockMachine(Server $template): void
+    private function lockMachine(Server $template): ?ServerMachine
     {
-        if ($template->machine_id !== null) {
-            ServerMachine::whereKey($template->machine_id)->lockForUpdate()->firstOrFail();
-        }
+        return $template->machine_id === null
+            ? null
+            : ServerMachine::whereKey($template->machine_id)->lockForUpdate()->firstOrFail();
     }
 
     private function reservePorts(object $job, Server $template): ?array
     {
-        [$start, $end] = $this->portRange($template->port);
-        $listen = (int) $template->server_port;
-        if ($start < 1 || $start > $end || $end > 65535 || $listen < 1 || $listen + $end - $start > 65535) {
+        $pool = $this->portPool($template);
+        if (!$pool) {
             return null;
         }
 
+        [$start, $end, $listen] = $pool;
         $this->lockMachine($template);
-        DB::table('ip_fulfillment_jobs')->where('status', 'failed')->whereNotNull('ingress_port')
-            ->where(fn ($query) => $query->where('ingress_host', $template->host)
-                ->when($template->machine_id !== null, fn ($query) => $query->orWhere('ingress_machine_id', $template->machine_id)))
-            ->whereNotIn('order_id', DB::table('ip_subscription_grants')->where('status', 'active')->whereNotNull('order_id')->select('order_id'))
-            ->update([
-                'ingress_host' => null, 'ingress_port' => null, 'ingress_server_port' => null,
-                'ingress_machine_id' => null, 'updated_at' => now(),
-            ]);
+        $this->releaseFailedPorts($template);
         [$usedPublic, $usedListen] = $this->usedPorts($template, $job->id);
         $previous = (int) $job->ingress_port;
         if ($job->ingress_host === $template->host
@@ -361,13 +398,46 @@ class FulfillmentService
             return [$previous, (int) $job->ingress_server_port];
         }
 
+        $ports = $this->freePorts($pool, $usedPublic, $usedListen);
+        if ($ports) {
+            DB::table('ip_fulfillment_jobs')->where('id', $job->id)->update([
+                'ingress_host' => $template->host, 'ingress_machine_id' => $template->machine_id,
+                'ingress_port' => $ports[0], 'ingress_server_port' => $ports[1], 'updated_at' => now(),
+            ]);
+        }
+
+        return $ports;
+    }
+
+    private function releaseFailedPorts(Server $template): void
+    {
+        DB::table('ip_fulfillment_jobs')->where('status', 'failed')->whereNotNull('ingress_port')
+            ->where(fn ($query) => $query->where('ingress_host', $template->host)
+                ->when($template->machine_id !== null, fn ($query) => $query->orWhere('ingress_machine_id', $template->machine_id)))
+            ->whereNotIn('order_id', DB::table('ip_subscription_grants')->where('status', 'active')->whereNotNull('order_id')->select('order_id'))
+            ->update([
+                'ingress_host' => null, 'ingress_port' => null, 'ingress_server_port' => null,
+                'ingress_machine_id' => null, 'updated_at' => now(),
+            ]);
+    }
+
+    private function portPool(Server $template): ?array
+    {
+        [$start, $end] = $this->portRange($template->port);
+        $listen = (int) $template->server_port;
+        if ($start < 1 || $start > $end || $end > 65535 || $listen < 1 || $listen + $end - $start > 65535) {
+            return null;
+        }
+
+        return [$start, $end, $listen];
+    }
+
+    private function freePorts(array $pool, array $usedPublic, array $usedListen): ?array
+    {
+        [$start, $end, $listen] = $pool;
         for ($public = $start; $public <= $end; $public++) {
             $server = $listen + $public - $start;
             if (!isset($usedPublic[$public]) && !isset($usedListen[$server])) {
-                DB::table('ip_fulfillment_jobs')->where('id', $job->id)->update([
-                    'ingress_host' => $template->host, 'ingress_machine_id' => $template->machine_id,
-                    'ingress_port' => $public, 'ingress_server_port' => $server, 'updated_at' => now(),
-                ]);
                 return [$public, $server];
             }
         }
@@ -375,11 +445,12 @@ class FulfillmentService
         return null;
     }
 
-    private function usedPorts(Server $template, string $jobId): array
+    private function usedPorts(Server $template, ?string $jobId = null): array
     {
         $public = [];
         $listen = [];
-        $jobs = DB::table('ip_fulfillment_jobs')->whereNotNull('ingress_port')->where('id', '<>', $jobId)
+        $jobs = DB::table('ip_fulfillment_jobs')->whereNotNull('ingress_port')
+            ->when($jobId !== null, fn ($query) => $query->where('id', '<>', $jobId))
             ->where(function ($query) use ($template) {
                 $query->where('ingress_host', $template->host);
                 if ($template->machine_id !== null) {
