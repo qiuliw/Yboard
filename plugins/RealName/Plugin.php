@@ -6,6 +6,7 @@ use App\Exceptions\ApiException;
 use App\Models\User;
 use App\Services\Plugin\AbstractPlugin;
 use App\Services\UserService;
+use Illuminate\Database\Eloquent\Builder;
 use Laravel\Sanctum\Sanctum;
 use Plugin\RealName\Models\AccountSession;
 use Plugin\RealName\Models\Identity;
@@ -16,6 +17,11 @@ class Plugin extends AbstractPlugin
     {
         Sanctum::usePersonalAccessTokenModel(AccountSession::class);
         $this->filter('guest_comm_config', [$this, 'injectRealNameConfig']);
+        $this->filter('admin.user.fetch.query', fn (Builder $users) => $users->addSelect([
+            'real_name_verified' => Identity::query()
+                ->selectRaw('count(*)')
+                ->whereColumn('panel_user_id', $users->getModel()->qualifyColumn('id')),
+        ])->withCasts(['real_name_verified' => 'boolean']));
 
         if ($this->getConfig('enabled', false) && $this->getConfig('require_purchase_verification', false)) {
             $this->listen('order.create.before', $this->requireVerifiedBuyer(...));
