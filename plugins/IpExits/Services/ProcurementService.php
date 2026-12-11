@@ -73,12 +73,72 @@ class ProcurementService
             return $job;
         }
 
+        $providerId = $provider->id;
+        $this->performPurchase($job, $purchase, $provider, function (array $node) use ($requestId, $providerId, $job) {
+            DB::transaction(function () use ($requestId, $providerId, $node, $job) {
+                $request = $this->paidRequest($requestId);
+                $this->provider($providerId, lock: true);
+                $this->assertLocation($request, $node['country'], $node['city']);
+                $id = $this->storeResource($providerId, $node, $requestId);
+                $this->completePurchase($requestId, $job, $id);
+            });
+        });
+
+        return $job;
+    }
+
+    public function buyForInventory(string $jobId, array $purchase): string
+    {
+        $purchase += ['country' => null];
+        $providerId = $purchase['provider_id'];
+        $purchase['days'] = (int) $purchase['days'];
+        $provider = DB::transaction(function () use ($jobId, $providerId, $purchase) {
+            $provider = $this->provider($providerId, lock: true);
+            $previous = DB::table('ip_jobs')->where('id', $jobId)->lockForUpdate()->first();
+            if ($previous) {
+                $operation = json_decode($previous->operation ?? '{}', true, flags: JSON_THROW_ON_ERROR);
+                if ($previous->request_id === null && $previous->provider_id === $providerId
+                    && ($operation['purchase'] ?? null) == $purchase && $previous->status === 'succeeded') {
+                    return null;
+                }
+
+                throw new \RuntimeException('原采购已提交，请检查采购记录和供应商库存');
+            }
+
+            DB::table('ip_jobs')->insert([
+                'id' => $jobId, 'request_id' => null, 'provider_id' => $providerId,
+                'operation' => json_encode(['purchase' => $purchase], JSON_THROW_ON_ERROR),
+                'status' => 'running', 'created_at' => now(), 'updated_at' => now(),
+            ]);
+
+            return $provider;
+        });
+        if ($provider) {
+            $this->performPurchase($jobId, $purchase, $provider, function (array $node) use ($providerId, $purchase, $jobId) {
+                DB::transaction(function () use ($providerId, $purchase, $node, $jobId) {
+                    $this->provider($providerId, lock: true);
+                    $this->assertLocation((object) $purchase, $node['country'], $node['city']);
+                    $id = $this->storeResource($providerId, $node);
+                    if (!DB::table('ip_resources')->where('id', $id)->where('status', 'available')
+                        ->whereNull('user_id')->whereNull('purchase_request_id')->exists()) {
+                        throw new \RuntimeException('供应商返回的 IP 已分配');
+                    }
+
+                    $this->recordPurchaseResult($jobId, $id);
+                });
+            });
+        }
+
+        return $jobId;
+    }
+
+    private function performPurchase(string $job, array $purchase, object $provider, callable $complete): void
+    {
         $client = WanzihkClient::fromProvider($provider);
         $channelMetadata = ['credit_snapshots' => ['before' => $this->creditSnapshot($client, $job)]];
         $this->saveChannelMetadata($job, $channelMetadata);
 
         try {
-            $providerId = $provider->id;
             $nodes = $client->purchase(
                 $purchase['product'], $purchase['business'], $purchase['city'], (int) $purchase['days']
             );
@@ -90,13 +150,7 @@ class ProcurementService
                 throw new \RuntimeException('供应商返回的 IP 已停用或已到期');
             }
 
-            DB::transaction(function () use ($requestId, $providerId, $node, $job) {
-                $request = $this->paidRequest($requestId);
-                $this->provider($providerId, lock: true);
-                $this->assertLocation($request, $node['country'], $node['city']);
-                $id = $this->storeResource($providerId, $node, $requestId);
-                $this->completePurchase($requestId, $job, $id);
-            });
+            $complete($node);
         } catch (\Throwable $e) {
             DB::table('ip_jobs')->where('id', $job)->where('status', 'running')->update([
                 'status' => 'unknown',
@@ -108,8 +162,6 @@ class ProcurementService
             $channelMetadata['credit_snapshots']['after'] = $this->creditSnapshot($client, $job);
             $this->saveChannelMetadata($job, $channelMetadata);
         }
-
-        return $job;
     }
 
     private function creditSnapshot(WanzihkClient $client, string $job): array
@@ -234,7 +286,7 @@ class ProcurementService
     {
         $existing = DB::table('ip_resources')->where('provider_id', $providerId)
             ->where('external_id', $node['external_id'])->lockForUpdate()->first();
-        if ($existing && ($existing->user_id || $existing->purchase_request_id)) {
+        if ($existing && ($existing->user_id || $existing->purchase_request_id || $existing->status === 'shared')) {
             if ($requestId !== null) {
                 throw new \RuntimeException('该出口已分配或保留给其他订单');
             }
@@ -260,6 +312,11 @@ class ProcurementService
         DB::table('ip_requests')->where('id', $requestId)->update([
             'resource_id' => $resource, 'status' => 'fulfilling', 'updated_at' => now(),
         ]);
+        $this->recordPurchaseResult($job, $resource);
+    }
+
+    private function recordPurchaseResult(string $job, string $resource): void
+    {
         DB::table('ip_jobs')->where('id', $job)->update([
             'status' => 'succeeded', 'result' => json_encode(['resource_id' => $resource]), 'updated_at' => now(),
         ]);

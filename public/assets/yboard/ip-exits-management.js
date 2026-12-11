@@ -27,13 +27,20 @@
     failed: '失败',
     completed: '已完成',
     cancelled: '已取消',
+    available: '在库',
+    shared: '已加入共享池',
   };
   const region = item => [item.country, item.city].filter(Boolean).join(' ') || '—';
-  const requestNumber = item => item.trade_no || item.id.slice(0, 8);
+  const requestNumber = item => item.inventory_purchase
+    ? `库存采购 · ${item.id.slice(0, 8)}`
+    : item.trade_no || item.id.slice(0, 8);
   const providerOptions = data => data.providers.filter(provider =>
     Number(provider.enabled) === 1 && Object.hasOwn(data.providerTypes, provider.kind)
   );
-  const matchingInventory = (data, item) => data.inventory.filter(ip => ip.provider_id === item.purchase?.provider_id);
+  const matchingInventory = (data, item) => data.inventory.filter(ip =>
+    ip.status === 'available' && ip.provider_id === item.purchase?.provider_id
+  );
+  const sharedTemplates = data => data.nodes.filter(node => node.machine_id && !node.enabled);
   const endpoint = (prefix, id, suffix = '') => `${prefix}/${encodeURIComponent(id)}${suffix}`;
 
   function describeDialog(type, item, data) {
@@ -53,8 +60,8 @@
             {name: 'provider_id', label: '采购供应商', options: providers, required: true, placeholder: '选择供应商',
               hint: providers.length === 0 ? '请先在「供应商」添加并启用账号。' : undefined},
             {name: 'product', label: '产品', options: Object.entries(products), required: true},
-            {name: 'country', label: '国家或地区代码', maxLength: 8, placeholder: 'US'},
-            {name: 'city', label: '城市', required: true, maxLength: 128},
+            {name: 'country', label: '默认国家或地区代码', maxLength: 8, placeholder: 'US'},
+            {name: 'city', label: '默认采购城市', required: true, maxLength: 128},
             {name: 'days', label: '采购天数', type: 'number', min: 1, max: 366, required: true},
             {name: 'business', label: '业务场景', required: true, maxLength: 128},
           ],
@@ -112,6 +119,37 @@
           title: '采购详情',
           description: [requestNumber(item), item.provider_name].filter(Boolean).join(' · '),
           creditSnapshots: item.purchase.channel_metadata.credit_snapshots,
+        };
+      case 'inventory-purchase': {
+        const providers = options(providerOptions(data));
+        const purchaseId = crypto.randomUUID();
+        return {
+          title: '采购到库存', description: '向所选供应商采购一个出口。采购成功后可在库存中加入共享池。',
+          path: '/inventory/purchase', method: 'POST', submitLabel: '确认采购', success: '出口已加入库存', columns: 2,
+          fields: [
+            {name: 'provider_id', label: '采购供应商', options: providers, required: true, placeholder: '选择供应商',
+              hint: providers.length === 0 ? '请先添加并启用采购供应商。' : undefined},
+            {name: 'product', label: '产品', options: Object.entries(products), required: true},
+            {name: 'country', label: '国家或地区代码', maxLength: 2, placeholder: 'JP'},
+            {name: 'city', label: '供应商城市', required: true, maxLength: 128},
+            {name: 'days', label: '采购天数', type: 'number', min: 1, max: 366, required: true},
+            {name: 'business', label: '业务场景', required: true, maxLength: 128},
+          ],
+          values: {provider_id: providers.length === 1 ? providers[0][0] : '', product: 'native', country: '', city: '', days: 30, business: 'other'},
+          payload: values => ({...values, purchase_id: purchaseId, country: values.country.trim().toUpperCase() || null, days: Number(values.days)}),
+        };
+      }
+      case 'share-inventory':
+        return {
+          title: '加入共享池', description: item.public_ip, path: endpoint('/inventory', item.id, '/share'),
+          method: 'POST', submitLabel: '加入共享池', success: '出口已加入共享池',
+          fields: [
+            {name: 'template_id', label: '入口模板', required: true, options: options(sharedTemplates(data)),
+              placeholder: '选择绑定服务器的停用模板'},
+            {name: 'group_id', label: '共享权限组', required: true, options: options(data.sharedGroups), placeholder: '选择共享权限组'},
+          ],
+          values: {template_id: '', group_id: ''},
+          payload: values => ({template_id: Number(values.template_id), group_id: Number(values.group_id)}),
         };
       case 'resolve':
         return {
@@ -261,7 +299,7 @@
       case 'requests':
         return {
           columns: [
-            cell('订单 / 申请', requestNumber, item => [requestNumber(item), item.id].join(' ')),
+            cell('订单 / 采购', requestNumber, item => [requestNumber(item), item.id].join(' ')),
             cell('用户', item => item.user_id),
             cell('履约策略', item => item.policy_name),
             cell('采购供应商', item => item.provider_name ?? '待配置'),
@@ -274,6 +312,7 @@
                 : status;
             }, item => item.purchase && state(item.purchase)),
             actions(item => {
+              if (item.inventory_purchase) return null;
               if (!item.purchase && !item.resource_id && ['paid', 'fulfilling'].includes(item.status)) {
                 return more('采购', () => open('purchase', item), {
                   opensDialog: true, disabled: !item.can_purchase,
@@ -291,11 +330,19 @@
         };
       case 'inventory':
         return {
+          add: '采购到库存', editor: 'inventory-purchase',
           columns: [
             cell('IP 地址', item => item.public_ip),
             cell('供应商', item => providers.get(item.provider_id) ?? '—'),
             cell('外部 ID', item => item.external_id),
             cell('地区', region),
+            cell('状态', showStatus, state),
+            cell('共享节点', item => item.node_name),
+            cell('到期时间', item => item.expires_at),
+            actions(item => item.status === 'available' ? more('加入共享池', () => open('share-inventory', item), {
+              opensDialog: true, disabled: !sharedTemplates(data).length || !data.sharedGroups.length,
+              reason: !sharedTemplates(data).length ? '请先配置绑定服务器的停用入口模板。' : undefined,
+            }) : null),
           ],
         };
       case 'jobs':

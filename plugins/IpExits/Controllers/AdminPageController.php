@@ -4,6 +4,7 @@ namespace Plugin\IpExits\Controllers;
 
 use App\Http\Controllers\Controller;
 use App\Models\Server;
+use App\Models\ServerGroup;
 use Illuminate\Support\Facades\DB;
 use Plugin\IpExits\Models\FulfillmentPolicy;
 use Plugin\IpExits\Services\ProcurementService;
@@ -13,17 +14,23 @@ class AdminPageController extends Controller
     public function data()
     {
         $nodes = Server::whereNotIn('id', DB::table('ip_exit_links')->select('node_id'))
-            ->orderBy('sort')->orderBy('name')->get(['id', 'name']);
+            ->orderBy('sort')->orderBy('name')->get(['id', 'name', 'enabled', 'machine_id']);
+        $sharedGroups = ServerGroup::orderBy('name')->get(['id', 'name']);
         $policies = FulfillmentPolicy::select(['id', 'name', 'server_id', 'mode', 'provider_id', 'country', 'city', 'days', 'product', 'business'])
             ->with('server:id,name')->withCount('planOptions')->orderBy('name')->get();
         $providers = DB::table('ip_providers')->orderBy('name')->get(['id', 'name', 'kind', 'user_id', 'enabled']);
         $providerTypes = ProcurementService::PROVIDER_TYPES;
         $requests = DB::table('ip_requests')->orderByDesc('created_at')->limit(50)
-            ->get(['id', 'trade_no', 'user_id', 'policy_id', 'provider_id', 'country', 'city', 'days', 'product', 'business', 'status', 'resource_id']);
-        $inventory = DB::table('ip_resources')
-            ->where('status', 'available')->whereNull('user_id')->whereNull('purchase_request_id')
-            ->orderByDesc('updated_at')->limit(100)
-            ->get(['id', 'provider_id', 'public_ip', 'external_id', 'country', 'city']);
+            ->get(['id', 'trade_no', 'user_id', 'policy_id', 'provider_id', 'country', 'city', 'days', 'product', 'business', 'status', 'resource_id', 'created_at']);
+        $inventory = DB::table('ip_resources as resource')
+            ->leftJoin('ip_exit_links as link', 'link.resource_id', '=', 'resource.id')
+            ->leftJoin('v2_server as node', 'node.id', '=', 'link.node_id')
+            ->where(fn ($query) => $query->where('resource.status', 'shared')
+                ->orWhere(fn ($available) => $available->where('resource.status', 'available')
+                    ->whereNull('resource.user_id')->whereNull('resource.purchase_request_id')))
+            ->orderByDesc('resource.updated_at')->limit(100)
+            ->get(['resource.id', 'resource.provider_id', 'resource.public_ip', 'resource.external_id',
+                'resource.country', 'resource.city', 'resource.status', 'resource.expires_at', 'node.name as node_name']);
         $jobs = DB::table('ip_fulfillment_jobs as job')
             ->leftJoin('ip_requests as request', 'request.order_id', '=', 'job.order_id')
             ->leftJoin('v2_plan as plan', 'plan.id', '=', 'job.plan_id')
@@ -56,8 +63,23 @@ class AdminPageController extends Controller
                 && $settings['city'] && $settings['days'] && $settings['product'] && $settings['business'];
         }
 
+        $inventoryPurchases = DB::table('ip_jobs')->whereNull('request_id')->orderByDesc('created_at')->limit(50)
+            ->get(['id', 'provider_id', 'status', 'operation', 'created_at'])
+            ->map(function ($job) use ($providerById) {
+                $operation = json_decode($job->operation ?? '{}', true);
+                return [
+                    'id' => $job->id, 'inventory_purchase' => true,
+                    'provider_name' => $providerById->get($job->provider_id)?->name,
+                    'purchase_country' => $operation['purchase']['country'] ?? null,
+                    'purchase_city' => $operation['purchase']['city'] ?? null,
+                    'status' => $job->status, 'created_at' => $job->created_at,
+                    'purchase' => ['status' => $job->status, 'channel_metadata' => $operation['channel_metadata'] ?? null],
+                ];
+            });
+        $requests = $requests->concat($inventoryPurchases)->sortByDesc('created_at')->take(50)->values();
+
         return $this->success(compact(
-            'nodes', 'policies', 'providers', 'providerTypes', 'requests', 'inventory', 'jobs'
+            'nodes', 'sharedGroups', 'policies', 'providers', 'providerTypes', 'requests', 'inventory', 'jobs'
         ))->header('Cache-Control', 'private, no-store');
     }
 }

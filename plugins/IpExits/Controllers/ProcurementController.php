@@ -7,6 +7,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
+use Plugin\IpExits\Services\FulfillmentService;
 use Plugin\IpExits\Services\ProcurementService;
 
 class ProcurementController extends Controller
@@ -54,6 +55,43 @@ class ProcurementController extends Controller
         }
 
         return $this->success(['job_id' => $jobId]);
+    }
+
+    public function purchaseInventory(Request $request)
+    {
+        $purchase = $request->validate([
+            'purchase_id' => 'required|uuid',
+            'provider_id' => 'required|string|max:36',
+            'product' => 'required|in:native,broadcast',
+            'business' => 'required|string|max:128',
+            'country' => 'nullable|string|regex:/^[A-Z]{2}$/D',
+            'city' => 'required|string|max:128',
+            'days' => 'required|integer|min:1|max:366',
+        ]);
+        $jobId = $purchase['purchase_id'];
+        unset($purchase['purchase_id']);
+        try {
+            app(ProcurementService::class)->buyForInventory($jobId, $purchase + ['country' => null]);
+        } catch (\RuntimeException $e) {
+            return $this->fail([409, $e->getMessage()]);
+        }
+
+        return $this->success(['job_id' => $jobId]);
+    }
+
+    public function shareInventory(Request $request, string $resourceId)
+    {
+        $data = $request->validate([
+            'template_id' => 'required|integer',
+            'group_id' => 'required|integer',
+        ]);
+        try {
+            $nodeId = app(FulfillmentService::class)->shareInventory($resourceId, $data['template_id'], $data['group_id']);
+        } catch (\RuntimeException $e) {
+            return $this->fail([409, $e->getMessage()]);
+        }
+
+        return $this->success(['node_id' => $nodeId]);
     }
 
     public function resolvePurchase(Request $request, string $requestId)

@@ -139,6 +139,11 @@ class SubscriptionVisibility
 
     public function servers(Collection $servers, User $user): Collection
     {
+        foreach ($servers as $node) {
+            if (in_array('yboard-shared', $node->tags ?? [], true)) {
+                $node->makeHidden(['custom_outbounds', 'custom_routes']);
+            }
+        }
         $managed = DB::table('ip_exit_links as links')
             ->leftJoin('ip_resources as resources', 'links.resource_id', '=', 'resources.id')
             ->where(fn ($query) => $query->whereNull('resources.status')->orWhere('resources.status', '<>', 'shared')
