@@ -16,7 +16,6 @@ use Symfony\Component\Yaml\Yaml;
 class SubscriptionVisibility
 {
     private const LEGACY_PROTOCOL = 'Plugin\XsideExits\ManagedClashMeta';
-    private const EXCLUSIVE = '独享 IP';
 
     public function useNativeTemplate(AbstractProtocol $protocol, array $parameters): AbstractProtocol
     {
@@ -49,7 +48,7 @@ class SubscriptionVisibility
                 !in_array($outbound['type'], ['selector', 'urltest', 'direct', 'dns', 'block'], true)), 'tag');
             $names = array_intersect($exclusive, $proxyTags);
             $root = $config['route']['final'] ?? null;
-            $config['outbounds'] = $this->appendExclusiveGroup($outbounds, $names, $proxyTags, 'tag', 'outbounds', 'selector', $root);
+            $config['outbounds'] = $this->appendExclusiveNodes($outbounds, $names, $proxyTags, 'tag', 'outbounds', 'selector', $root);
 
             return $response->setData($config);
         }
@@ -58,7 +57,7 @@ class SubscriptionVisibility
         $present = array_column($config['proxies'] ?? [], 'name');
         $catchAll = collect($config['rules'] ?? [])->first(fn ($rule) => str_starts_with($rule, 'MATCH,'));
         $root = $catchAll ? explode(',', $catchAll, 2)[1] : null;
-        $config['proxy-groups'] = $this->appendExclusiveGroup($groups, array_intersect($exclusive, $present), $present, 'name', 'proxies', 'select', $root);
+        $config['proxy-groups'] = $this->appendExclusiveNodes($groups, array_intersect($exclusive, $present), $present, 'name', 'proxies', 'select', $root);
         if ($config['proxy-groups'] !== $groups) {
             $response->setContent(Yaml::dump($config, 2, 4, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE));
         }
@@ -66,7 +65,7 @@ class SubscriptionVisibility
         return $response;
     }
 
-    private function appendExclusiveGroup(
+    private function appendExclusiveNodes(
         array $groups,
         array $exclusive,
         array $proxyNames,
@@ -80,34 +79,30 @@ class SubscriptionVisibility
         }
         $groupsByName = array_column($groups, null, $key);
         $rootGroup = $root && isset($groupsByName[$root]) ? $groupsByName[$root] : collect($groups)->firstWhere('type', $selector);
-        if (!$rootGroup || ($rootGroup['type'] ?? null) !== $selector || $rootGroup[$key] === self::EXCLUSIVE) {
+        if (!$rootGroup || ($rootGroup['type'] ?? null) !== $selector) {
             return $groups;
         }
         $root = $rootGroup[$key];
-        $privateMembers = [...$exclusive, self::EXCLUSIVE];
+        $exclusive = array_values(array_unique($exclusive));
         $sharedNodes = array_values(array_diff($proxyNames, $exclusive));
 
         foreach ($groupsByName as $name => &$group) {
-            if ($name === $root || $name === self::EXCLUSIVE || !isset($group[$members])) {
+            if ($name === $root || !isset($group[$members])) {
                 continue;
             }
-            $remaining = array_values(array_diff($group[$members], $privateMembers));
+            $remaining = array_values(array_diff($group[$members], $exclusive));
             if ($remaining === $group[$members]) {
                 continue;
             }
-            $group[$members] = $remaining ?: ($sharedNodes ?: [self::EXCLUSIVE]);
+            $group[$members] = $remaining ?: ($sharedNodes ?: [$exclusive[0]]);
             if (isset($group['default']) && !in_array($group['default'], $group[$members], true)) {
                 unset($group['default']);
             }
         }
         unset($group);
 
-        $rootGroup[$members] = [...array_diff($rootGroup[$members] ?? [], $privateMembers), self::EXCLUSIVE];
-        if (isset($rootGroup['default']) && !in_array($rootGroup['default'], $rootGroup[$members], true)) {
-            unset($rootGroup['default']);
-        }
+        $rootGroup[$members] = array_values(array_unique([...($rootGroup[$members] ?? []), ...$exclusive]));
         $groupsByName[$root] = $rootGroup;
-        $groupsByName[self::EXCLUSIVE] = [$key => self::EXCLUSIVE, 'type' => $selector, $members => array_values(array_unique($exclusive))];
 
         return array_values($groupsByName);
     }
