@@ -31,6 +31,10 @@ dns:
     "+.githubusercontent.com": "https://dns.cloudflare.com/dns-query"
     "+.openai.com": "https://dns.cloudflare.com/dns-query"
     "+.chatgpt.com": "https://dns.cloudflare.com/dns-query"
+    "+.oaistatic.com": "https://dns.cloudflare.com/dns-query"
+    "+.oaiusercontent.com": "https://dns.cloudflare.com/dns-query"
+    "+.oaistatsig.com": "https://dns.cloudflare.com/dns-query"
+    "+.openaimerge.com": "https://dns.cloudflare.com/dns-query"
     "+.anthropic.com": "https://dns.cloudflare.com/dns-query"
   nameserver:
     - https://doh.pub/dns-query
@@ -137,6 +141,20 @@ rule-providers:
     path: ./ruleset/proxy.yaml
     interval: 86400
 
+  gfw:
+    type: http
+    behavior: domain
+    url: https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/gfw.txt
+    path: ./ruleset/gfw.yaml
+    interval: 86400
+
+  tld-not-cn:
+    type: http
+    behavior: domain
+    url: https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/tld-not-cn.txt
+    path: ./ruleset/tld-not-cn.yaml
+    interval: 86400
+
   direct:
     type: http
     behavior: domain
@@ -170,6 +188,12 @@ rules:
   - DOMAIN,clash.razord.top,DIRECT
   - DOMAIN,yacd.haishan.me,DIRECT
   - RULE-SET,private,DIRECT
+  - DOMAIN-SUFFIX,chatgpt.com,$app_name
+  - DOMAIN-SUFFIX,openai.com,$app_name
+  - DOMAIN-SUFFIX,oaistatic.com,$app_name
+  - DOMAIN-SUFFIX,oaiusercontent.com,$app_name
+  - DOMAIN-SUFFIX,oaistatsig.com,$app_name
+  - DOMAIN-SUFFIX,openaimerge.com,$app_name
   - RULE-SET,reject,REJECT
   - RULE-SET,icloud,DIRECT
   - RULE-SET,apple,DIRECT

@@ -4,7 +4,10 @@ namespace Plugin\IpExits\Services;
 
 use App\Models\Server;
 use App\Models\User;
+use App\Protocols\Clash;
 use App\Protocols\ClashMeta;
+use App\Protocols\SingBox;
+use App\Protocols\Stash;
 use App\Support\AbstractProtocol;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -13,48 +16,120 @@ use Symfony\Component\Yaml\Yaml;
 class SubscriptionVisibility
 {
     private const LEGACY_PROTOCOL = 'Plugin\XsideExits\ManagedClashMeta';
+    private const SHARED = '默认线路';
+    private const EXCLUSIVE = '独享 IP';
 
-    public function protocol(AbstractProtocol $protocol, array $parameters): AbstractProtocol
+    public function useNativeTemplate(AbstractProtocol $protocol, array $parameters): AbstractProtocol
     {
-        if ($protocol::class === self::LEGACY_PROTOCOL
-            && collect($parameters['servers'])->contains(fn ($server) => in_array('yboard-exclusive', $server['tags'] ?? [], true))) {
-            return new ClashMeta(...$parameters);
-        }
-
-        return $protocol;
+        return $protocol::class === self::LEGACY_PROTOCOL ? new ClashMeta(...$parameters) : $protocol;
     }
 
-    public function includeSharedProxies($response, AbstractProtocol $protocol, array $parameters)
+    public function includeManagedGroups($response, AbstractProtocol $protocol, array $parameters)
     {
-        $shared = array_values(array_filter(
-            $parameters['servers'],
-            fn ($server) => in_array('yboard-shared', $server['tags'] ?? [], true),
-        ));
-        if ($protocol::class !== self::LEGACY_PROTOCOL || !$shared) {
+        $clashFormat = $protocol instanceof ClashMeta || $protocol instanceof Clash || $protocol instanceof Stash;
+        if (!$clashFormat && !$protocol instanceof SingBox) {
             return $response;
         }
+        $servers = collect($parameters['servers']);
+        $legacyIds = [];
+        if (class_exists(self::LEGACY_PROTOCOL)) {
+            $legacyIds = Server::whereKey($servers->pluck('id')->filter()->all())->get(['id', 'tags'])
+                ->filter(fn (Server $node) => ($node->tags[0] ?? null) === 'xside' && ($node->tags[3] ?? null) === 'exclusive')
+                ->modelKeys();
+        }
+        $exclusive = $servers->filter(fn ($server) =>
+            in_array('yboard-exclusive', $server['tags'] ?? [], true) || in_array($server['id'] ?? null, $legacyIds, true)
+        )->pluck('name')->all();
+        if (!$exclusive) {
+            return $response;
+        }
+        if ($protocol instanceof SingBox) {
+            $config = $response->getData(true);
+            $outbounds = $config['outbounds'] ?? [];
+            $proxyTags = array_column(array_filter($outbounds, fn ($outbound) =>
+                !in_array($outbound['type'], ['selector', 'urltest', 'direct', 'dns', 'block'], true)), 'tag');
+            $names = array_intersect($exclusive, $proxyTags);
+            $root = $config['route']['final'] ?? null;
+            $config['outbounds'] = $this->switchGroups($outbounds, $names, $proxyTags, 'tag', 'outbounds', 'selector', $root);
 
+            return $response->setData($config);
+        }
         $config = Yaml::parse($response->getContent());
-        $native = new ClashMeta(...array_replace($parameters, ['servers' => $shared]));
-        $names = array_column($shared, 'name');
+        $groups = $config['proxy-groups'] ?? [];
         $present = array_column($config['proxies'] ?? [], 'name');
-        $extra = array_values(array_filter(
-            Yaml::parse($native->handle()->getContent())['proxies'] ?? [],
-            fn ($proxy) => in_array($proxy['name'], $names, true) && !in_array($proxy['name'], $present, true),
-        ));
-        if (!$extra) {
-            return $response;
+        $catchAll = collect($config['rules'] ?? [])->first(fn ($rule) => str_starts_with($rule, 'MATCH,'));
+        $root = $catchAll ? explode(',', $catchAll, 2)[1] : null;
+        $config['proxy-groups'] = $this->switchGroups($groups, array_intersect($exclusive, $present), $present, 'name', 'proxies', 'select', $root);
+        if ($config['proxy-groups'] !== $groups) {
+            $response->setContent(Yaml::dump($config, 2, 4, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE));
         }
-        $config['proxies'] = array_merge($config['proxies'] ?? [], $extra);
-        foreach ($config['proxy-groups'] as &$group) {
-            if (($group['name'] ?? null) === '默认线路') {
-                $group['proxies'] = array_values(array_unique(array_merge($group['proxies'], array_column($extra, 'name'))));
-                break;
-            }
-        }
-        $response->setContent(Yaml::dump($config, 2, 4, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE));
 
         return $response;
+    }
+
+    private function switchGroups(
+        array $groups,
+        array $exclusive,
+        array $proxyNames,
+        string $key,
+        string $members,
+        string $selector,
+        ?string $root = null,
+    ): array {
+        if (!$exclusive) {
+            return $groups;
+        }
+        $groupsByName = array_column($groups, null, $key);
+        $rootGroup = $root && isset($groupsByName[$root]) ? $groupsByName[$root] : collect($groups)->firstWhere('type', $selector);
+        if (!$rootGroup || ($rootGroup['type'] ?? null) !== $selector || $rootGroup[$key] === self::EXCLUSIVE) {
+            return $groups;
+        }
+        $root = $rootGroup[$key];
+        $shared = $root === self::SHARED ? '共享线路' : self::SHARED;
+        $privateMembers = [...$exclusive, self::EXCLUSIVE];
+        $sharedNodes = array_values(array_diff($proxyNames, $exclusive));
+        $sharedMembers = array_values(array_diff($rootGroup[$members] ?? [], $privateMembers));
+
+        foreach ($groupsByName as $name => &$group) {
+            if ($name === $root || $name === self::EXCLUSIVE || !isset($group[$members])) {
+                continue;
+            }
+            $remaining = array_values(array_diff($group[$members], $privateMembers));
+            if ($remaining === $group[$members]) {
+                continue;
+            }
+            $group[$members] = $remaining ?: ($sharedNodes ?: [self::EXCLUSIVE]);
+            if (isset($group['default']) && !in_array($group['default'], $group[$members], true)) {
+                unset($group['default']);
+            }
+        }
+        unset($group);
+
+        $choices = [];
+        if ($sharedNodes) {
+            if (isset($groupsByName[$shared])) {
+                $choices = array_values(array_unique([$shared, ...$sharedMembers]));
+            } else {
+                $sharedGroup = $rootGroup;
+                $sharedGroup[$key] = $shared;
+                $sharedGroup[$members] = $sharedMembers ?: $sharedNodes;
+                if (isset($sharedGroup['default']) && !in_array($sharedGroup['default'], $sharedGroup[$members], true)) {
+                    unset($sharedGroup['default']);
+                }
+                $groupsByName[$shared] = $sharedGroup;
+                $choices = [$shared];
+            }
+        }
+        $groupsByName[self::EXCLUSIVE] = [$key => self::EXCLUSIVE, 'type' => $selector, $members => array_values(array_unique($exclusive))];
+        $rootGroup[$members] = [...$choices, self::EXCLUSIVE];
+        if ($selector === 'select') {
+            $rootGroup['hidden'] = false;
+        } else {
+            $rootGroup['default'] = $rootGroup[$members][0];
+        }
+        $groupsByName[$root] = $rootGroup;
+
+        return array_values($groupsByName);
     }
 
     public function servers(Collection $servers, User $user): Collection

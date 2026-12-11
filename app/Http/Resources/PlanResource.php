@@ -24,6 +24,7 @@ class PlanResource extends JsonResource
             'group_id' => $this->resource['group_id'],
             'name' => $this->resource['name'],
             'tags' => $this->resource['tags'],
+            'ip_countries' => $this->whenNotNull($this->resource['ip_countries']),
             'content' => $this->formatContent(),
             ...$this->getPeriodPrices(),
             'capacity_limit' => $this->getFormattedCapacityLimit(),

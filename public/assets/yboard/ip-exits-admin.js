@@ -1,6 +1,7 @@
 (() => {
   const api = '/api/v1/ip-exits';
   const policyField = 'hooks.ip_fulfillment_policy_id';
+  const countryField = 'hooks.ip_countries';
 
   async function request(path, {method = "GET", body, signal} = {}) {
     let authorization;
@@ -46,7 +47,9 @@
     }, [open]);
 
     const element = react.createElement;
-    return element(ui.Field, {
+    const policyId = form.watch(policyField);
+    const policy = policies?.find(item => Number(item.id) === Number(policyId));
+    return element(react.Fragment, null, element(ui.Field, {
       control: form.control,
       name: policyField,
       render: ({field}) => element(ui.Item, {'data-ip-plan-policy': ''},
@@ -54,7 +57,10 @@
         element(ui.Select, {
           disabled: policies === null,
           value: field.value == null ? 'none' : String(field.value),
-          onValueChange: value => field.onChange(value === 'none' ? null : Number(value)),
+          onValueChange: value => {
+            field.onChange(value === 'none' ? null : Number(value));
+            if (value === 'none') form.setValue(countryField, []);
+          },
         },
         element(ui.Control, null, element(ui.Trigger, null, element(ui.Value))),
         element(ui.Options, null,
@@ -65,7 +71,36 @@
         element(ui.Message),
         error ? element('p', {className: 'text-sm text-destructive', role: 'status'}, error) : null,
       ),
-    });
+    }), policyId == null ? null : element(ui.Field, {
+      control: form.control,
+      name: countryField,
+      render: ({field}) => {
+        const countries = field.value ?? [];
+        const update = (index, key, value) => field.onChange(countries.map(
+          (country, position) => position === index ? {...country, [key]: value} : country,
+        ));
+        const inputClass = 'flex h-9 w-full rounded-md border border-input bg-background px-3 text-sm';
+        return element(ui.Item, {className: 'md:col-span-2'},
+          element('div', {className: 'flex items-center justify-between gap-2'},
+            element(ui.Label, null, '可选国家或地区'),
+            element(ui.Button, {type: 'button', variant: 'outline', size: 'sm', disabled: countries.length >= 50,
+              onClick: () => field.onChange([...countries, {code: '', name: '', city: ''}])}, '添加国家或地区')),
+          ...countries.map((country, index) => element('div', {key: index, className: 'grid grid-cols-[5rem_1fr_auto] gap-2 md:grid-cols-[6rem_1fr_1fr_auto]'},
+            element('input', {className: inputClass, 'aria-label': `第 ${index + 1} 项国家代码`, placeholder: 'JP',
+              maxLength: 2, value: country.code, onChange: event => update(index, 'code', event.target.value.toUpperCase())}),
+            element('input', {className: inputClass, 'aria-label': `第 ${index + 1} 项显示名称`, placeholder: '显示名称（可选）',
+              maxLength: 64, value: country.name ?? '', onChange: event => update(index, 'name', event.target.value)}),
+            element('input', {className: inputClass + ' col-start-1 col-span-2 md:col-auto', 'aria-label': `第 ${index + 1} 项采购城市`,
+              placeholder: policy?.mode === 'automatic' ? '供应商城市（必填）' : '供应商城市（可选）',
+              maxLength: 128, value: country.city ?? '', onChange: event => update(index, 'city', event.target.value)}),
+            element(ui.Button, {className: 'col-start-3 row-start-1 md:col-auto md:row-auto', type: 'button', variant: 'ghost', size: 'sm',
+              'aria-label': `移除第 ${index + 1} 项`,
+              onClick: () => field.onChange(countries.filter((_, position) => position !== index))}, '移除'),
+          )),
+          element(ui.Message),
+        );
+      },
+    }));
   }
 
   window.yboardIp = {request, PlanField};

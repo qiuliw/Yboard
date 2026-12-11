@@ -81,7 +81,8 @@ class OrderController extends Controller
             $user,
             $plan,
             $request->input('period'),
-            $request->input('coupon_code')
+            $request->input('coupon_code'),
+            ['ip_country' => $request->validated('ip_country')],
         );
 
         return $this->success($order->trade_no);

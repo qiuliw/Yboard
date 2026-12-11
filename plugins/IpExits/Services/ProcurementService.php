@@ -16,12 +16,13 @@ class ProcurementService
 
     public static function settingsFor(object $request, ?FulfillmentPolicy $policy): array
     {
+        $hasOtherCountry = $request->country && strcasecmp($request->country, (string) $policy?->country) !== 0;
         return [
             'provider_id' => $request->provider_id ?? $policy?->provider_id,
             'product' => $request->product ?? $policy?->product,
             'business' => $request->business ?? $policy?->business,
             'country' => $request->city ? $request->country : ($request->country ?? $policy?->country),
-            'city' => $request->city ?? $policy?->city,
+            'city' => $request->city ?? ($hasOtherCountry ? null : $policy?->city),
             'days' => $request->days ?? $policy?->days,
         ];
     }

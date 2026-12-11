@@ -13,7 +13,7 @@ class FulfillmentPolicyController extends Controller
 {
     public function index()
     {
-        return $this->success(FulfillmentPolicy::orderBy('name')->get(['id', 'name']));
+        return $this->success(FulfillmentPolicy::orderBy('name')->get(['id', 'name', 'mode']));
     }
 
     public function save(Request $request)
@@ -55,7 +55,7 @@ class FulfillmentPolicyController extends Controller
             if ($policy->planOptions()->exists()) {
                 return $this->fail([409, '策略仍绑定套餐，请先在套餐编辑页解除绑定']);
             }
-            if (DB::table('ip_requests')->where('policy_id', $policyId)->whereIn('status', ['paid', 'fulfilling'])->exists()) {
+            if (DB::table('ip_requests')->where('policy_id', $policyId)->whereIn('status', ['awaiting_payment', 'pending', 'paid', 'fulfilling'])->exists()) {
                 return $this->fail([409, '策略仍有关联的待履约订单']);
             }
 

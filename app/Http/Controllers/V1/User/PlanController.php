@@ -8,6 +8,8 @@ use App\Http\Resources\PlanResource;
 use App\Models\Plan;
 use App\Models\User;
 use App\Services\PlanService;
+use App\Services\Plugin\HookManager;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\Request;
 
 class PlanController extends Controller
@@ -29,7 +31,8 @@ class PlanController extends Controller
             if (!$this->planService->isPlanAvailableForUser($plan, $user)) {
                 return $this->fail([400, __('Subscription plan does not exist')]);
             }
-            return $this->success(PlanResource::make($plan));
+            $plans = HookManager::filter('public.plan.fetch', new Collection([$plan]));
+            return $this->success(PlanResource::make($plans->first()));
         }
 
         $plans = $this->planService->getAvailablePlans();
