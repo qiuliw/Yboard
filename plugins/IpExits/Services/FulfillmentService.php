@@ -183,7 +183,7 @@ class FulfillmentService
 
             $ports = $this->reservePorts($job, $template);
             if (!$ports) {
-                $this->awaitResource($jobId, '履约节点没有可用端口');
+                $this->awaitResource($jobId, '入口节点没有可用端口');
                 return null;
             }
 
@@ -231,16 +231,16 @@ class FulfillmentService
             $template = Server::whereKey($templateId)->lockForUpdate()->first();
             if (!$template || $template->enabled || !$template->machine_id
                 || DB::table('ip_exit_links')->where('node_id', $templateId)->exists()) {
-                throw new \RuntimeException('请选择绑定服务器且已停用的入口模板');
+                throw new \RuntimeException('请选择已绑定服务器的停用入口节点');
             }
             if (!$this->lockMachine($template)?->is_active) {
-                throw new \RuntimeException('入口模板绑定的服务器未启用');
+                throw new \RuntimeException('入口节点所在服务器未启用');
             }
             $this->releaseFailedPorts($template);
             $pool = $this->portPool($template);
             $ports = $pool ? $this->freePorts($pool, ...$this->usedPorts($template)) : null;
             if (!$ports) {
-                throw new \RuntimeException('入口模板没有可用端口');
+                throw new \RuntimeException('入口节点没有可用端口');
             }
             if (!ServerGroup::whereKey($groupId)->lockForUpdate()->first()) {
                 throw new \RuntimeException('共享权限组不存在');

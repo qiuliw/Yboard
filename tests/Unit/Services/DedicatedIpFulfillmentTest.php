@@ -8,6 +8,7 @@ use App\Models\Plugin;
 use App\Models\Server;
 use App\Models\ServerMachine;
 use App\Models\User;
+use App\Services\Plugin\PluginManager;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -58,8 +59,8 @@ class DedicatedIpFulfillmentTest extends TestCase
             'code' => 'real_name', 'name' => 'real_name', 'type' => 'feature', 'version' => '0.1.0',
             'is_enabled' => true, 'config' => json_encode(['enabled' => true, 'force_on_exclusive' => true]),
         ]);
-        $plugin = new \Plugin\IpExits\Plugin('ip_exits');
-        $plugin->boot();
+        $this->app->forgetInstance(PluginManager::class);
+        app(PluginManager::class)->initializeEnabledPlugins();
 
         $buyer = $this->user();
         $other = $this->user();
@@ -178,6 +179,7 @@ class DedicatedIpFulfillmentTest extends TestCase
         $this->assertDatabaseHas('ip_fulfillment_jobs', ['order_id' => $order->id, 'status' => 'completed']);
         $owned = Server::findOrFail(DB::table('ip_exit_links')->value('node_id'));
         $this->assertEquals([], $owned->group_ids);
+        $this->assertSame($template->host, $owned->host);
         $this->assertSame($template->machine_id, $owned->machine_id);
         $this->assertSame('18511', (string) $owned->port);
         $this->assertSame(19411, (int) $owned->server_port);
@@ -185,6 +187,7 @@ class DedicatedIpFulfillmentTest extends TestCase
         $this->assertCount(2, $owned->custom_routes);
         $this->assertSame(['domain:example.net'], $owned->custom_routes[0]['domain']);
         $this->assertSame('yboard-egress', $owned->custom_routes[1]['outboundTag']);
+        $this->assertSame('192.0.2.10', $owned->custom_outbounds[0]['settings']['servers'][0]['address']);
         $this->assertSame([$buyer->id], \App\Services\ServerService::getAvailableUsers($owned)->pluck('id')->all());
         $subscription = \App\Services\ServerService::getAvailableServers($buyer);
         $this->assertSame([$owned->id], array_column($subscription, 'id'));
