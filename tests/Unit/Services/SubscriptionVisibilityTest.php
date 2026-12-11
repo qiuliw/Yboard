@@ -45,10 +45,8 @@ class SubscriptionVisibilityTest extends TestCase
         $result = $service->includeManagedGroups(
             response(Yaml::dump($rendered)), new ClashMeta([], $servers), ['servers' => $servers]
         );
-        $root['proxies'][] = '独享 IP';
-        $config['proxy-groups'] = [$root, $automatic, $fallback, $hidden, [
-            'name' => '独享 IP', 'type' => 'select', 'proxies' => [self::PRIVATE],
-        ]];
+        $root['proxies'][] = self::PRIVATE;
+        $config['proxy-groups'] = [$root, $automatic, $fallback, $hidden];
         $this->assertSame($config, Yaml::parse($result->getContent()));
     }
 
@@ -69,11 +67,23 @@ class SubscriptionVisibilityTest extends TestCase
         $result = (new SubscriptionVisibility())->includeManagedGroups(
             response()->json($config), new SingBox([], $servers), ['servers' => $servers]
         );
-        $expected = [$root, $automatic, ...$proxies, [
-            'tag' => '独享 IP', 'type' => 'selector', 'outbounds' => [self::PRIVATE],
-        ]];
-        $expected[0]['outbounds'] = ['自动选择', self::SHARED, '独享 IP'];
+        $expected = [$root, $automatic, ...$proxies];
         $expected[1]['outbounds'] = [self::SHARED];
         $this->assertSame(['outbounds' => $expected, 'route' => $config['route']], $result->getData(true));
+    }
+
+    public function test_clash_keeps_a_usable_fallback_for_an_exclusive_only_subscription(): void
+    {
+        $servers = [$this->servers()[1]];
+        $root = ['name' => 'waf', 'type' => 'select', 'proxies' => ['自动选择']];
+        $automatic = ['name' => '自动选择', 'type' => 'url-test', 'proxies' => [self::PRIVATE]];
+        $config = ['proxies' => $servers, 'proxy-groups' => [$root, $automatic], 'rules' => ['MATCH,waf']];
+
+        $result = (new SubscriptionVisibility())->includeManagedGroups(
+            response(Yaml::dump($config)), new ClashMeta([], $servers), ['servers' => $servers]
+        );
+        $root['proxies'][] = self::PRIVATE;
+        $config['proxy-groups'] = [$root, $automatic];
+        $this->assertSame($config, Yaml::parse($result->getContent()));
     }
 }
