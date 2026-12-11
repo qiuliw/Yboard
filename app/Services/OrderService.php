@@ -63,6 +63,7 @@ class OrderService
         Plan $plan,
         string $period,
         ?string $couponCode = null,
+        array $options = [],
     ): Order {
         $userService = app(UserService::class);
         $planService = new PlanService($plan);
@@ -71,7 +72,7 @@ class OrderService
 
         HookManager::call('order.create.before', [$user, $plan, $period, $couponCode]);
 
-        return DB::transaction(function () use ($user, $plan, $period, $couponCode, $userService) {
+        return DB::transaction(function () use ($user, $plan, $period, $couponCode, $userService, $options) {
             $user = User::lockForUpdate()->find($user->id);
             if (!$user) {
                 throw new ApiException(__('The user does not exist'));
@@ -110,6 +111,7 @@ class OrderService
                 throw new ApiException(__('Failed to create order'));
             }
 
+            HookManager::call('order.create.options', [$order, $options]);
             HookManager::call('order.create.after', $order);
             // 兼容旧钩子
             HookManager::call('order.after_create', $order);

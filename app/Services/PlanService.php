@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Plan;
 use App\Models\User;
 use App\Exceptions\ApiException;
+use App\Services\Plugin\HookManager;
 use Illuminate\Database\Eloquent\Collection;
 
 class PlanService
@@ -24,13 +25,15 @@ class PlanService
      */
     public function getAvailablePlans(): Collection
     {
-        return Plan::where('show', true)
+        $plans = Plan::where('show', true)
             ->where('sell', true)
             ->orderBy('sort')
             ->get()
             ->filter(function ($plan) {
                 return $this->hasCapacity($plan);
             });
+
+        return HookManager::filter('public.plan.fetch', $plans);
     }
 
     /**

@@ -15,7 +15,7 @@
     };
   </script>
   @if($ipFulfillmentEnabled ?? false)
-    <script src="/assets/yboard/ip-exits-admin.js?v=8"></script>
+    <script src="/assets/yboard/ip-exits-admin.js?v=9"></script>
     <script src="/assets/yboard/ip-exits-management.js?v=12"></script>
   @endif
   <script src="/assets/yboard/client-packages.js?v=1"></script>
@@ -71,7 +71,7 @@
       <script src="/assets/admin/{{ $locale }}"></script>
     @endforeach
     @foreach($scripts as $js)
-      <script type="module" crossorigin src="/assets/admin/{{ $js }}"></script>
+      <script type="module" crossorigin src="/assets/admin/{{ $js }}?v={{ filemtime(public_path('assets/admin/' . $js)) }}"></script>
     @endforeach
   @else
     {{-- Fallback: hardcoded paths for backward compatibility --}}

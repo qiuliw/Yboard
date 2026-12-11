@@ -11,9 +11,9 @@ class PlanOption extends Model
     protected $primaryKey = 'plan_id';
     public $incrementing = false;
 
-    protected $fillable = ['plan_id', 'fulfillment_policy_id'];
+    protected $fillable = ['plan_id', 'fulfillment_policy_id', 'countries'];
 
-    protected $casts = ['fulfillment_policy_id' => 'integer'];
+    protected $casts = ['fulfillment_policy_id' => 'integer', 'countries' => 'array'];
 
     public function fulfillmentPolicy(): BelongsTo
     {

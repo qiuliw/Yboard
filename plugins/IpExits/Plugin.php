@@ -15,14 +15,17 @@ class Plugin extends AbstractPlugin
         $visibility = app(SubscriptionVisibility::class);
         $this->filter('server.subscription.candidates', $visibility->servers(...));
         $this->filter('server.users.granted_ids', $visibility->userIds(...));
-        $this->filter('client.subscribe.protocol', $visibility->protocol(...));
-        $this->filter('client.subscribe.response', $visibility->includeSharedProxies(...));
+        $this->filter('client.subscribe.protocol', $visibility->useNativeTemplate(...));
+        $this->filter('client.subscribe.response', $visibility->includeManagedGroups(...));
         $settings = app(PlanFulfillmentSettings::class);
+        $this->filter('public.plan.fetch', $settings->populatePublic(...));
         $this->filter('admin.plan.fetch', $settings->populate(...));
         $this->filter('admin.plan.save.rules', $settings->rules(...));
         $this->listen('admin.plan.saved', $settings->save(...));
         $fulfillment = app(FulfillmentService::class);
-        $this->listen('order.create.after', $fulfillment->reserveOrder(...));
+        $this->listen('order.create.options', fn (array $payload) => $fulfillment->reserveOrder(
+            $payload[0], $payload[1]['ip_country'] ?? null,
+        ));
         $this->listen('order.cancel.before', $fulfillment->releaseUnpaidOrder(...));
         $this->listen('order.open.completed', $fulfillment->queuePaidOrder(...));
     }

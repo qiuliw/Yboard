@@ -17,13 +17,25 @@ use Plugin\IpExits\Models\PlanOption;
 
 class FulfillmentService
 {
-    public function reserveOrder(Order $order): void
+    public function reserveOrder(Order $order, ?string $country = null): void
     {
         if ($order->period === Plan::PERIOD_RESET_TRAFFIC) {
             return;
         }
 
-        $policy = PlanOption::find($order->plan_id)?->fulfillmentPolicy;
+        $binding = PlanOption::whereKey($order->plan_id)->lockForUpdate()->first();
+        $policy = $binding?->fulfillmentPolicy;
+        $countries = collect($binding?->countries ?? []);
+        if ($country !== null || $countries->isNotEmpty()) {
+            $choice = $country === null && $countries->count() === 1
+                ? $countries->first() : $countries->firstWhere('code', $country);
+            if (!$policy || !$choice) {
+                throw new ApiException('请选择该套餐支持的国家或地区', 422);
+            }
+            $this->createRequest($order, $policy, 'awaiting_payment', [
+                'country' => $choice['code'], 'city' => $choice['city'] ?? null,
+            ]);
+        }
         if ($policy?->mode !== FulfillmentPolicy::AUTOMATIC) {
             return;
         }
@@ -45,6 +57,8 @@ class FulfillmentService
     {
         DB::table('ip_fulfillment_jobs')->where('order_id', $order->id)
             ->where('status', 'awaiting_payment')->delete();
+        DB::table('ip_requests')->where('order_id', $order->id)
+            ->where('status', 'awaiting_payment')->delete();
     }
 
     public function queuePaidOrder(Order $order): void
@@ -53,8 +67,11 @@ class FulfillmentService
             return;
         }
 
-        $policy = PlanOption::find($order->plan_id)?->fulfillmentPolicy;
-        if (!$policy) {
+        $request = DB::table('ip_requests')->where('order_id', $order->id)->first();
+        $policy = $request?->policy_id
+            ? FulfillmentPolicy::find($request->policy_id)
+            : PlanOption::find($order->plan_id)?->fulfillmentPolicy;
+        if (!$policy && !$request?->policy_id) {
             return;
         }
 
@@ -62,27 +79,30 @@ class FulfillmentService
         DB::table('ip_fulfillment_jobs')->where('order_id', $order->id)
             ->where('status', 'awaiting_payment')->update(['status' => 'pending', 'updated_at' => now()]);
 
-        $request = DB::table('ip_requests')->where('order_id', $order->id)->first();
         if ($request) {
-            $requestPolicy = $request->policy_id ? FulfillmentPolicy::find($request->policy_id) : $policy;
             DB::table('ip_requests')->where('id', $request->id)
                 ->whereIn('status', ['awaiting_payment', 'pending'])
                 ->update([
                     'status' => 'paid',
-                    'policy_id' => $request->policy_id ?? $policy->id,
+                    'policy_id' => $request->policy_id ?? $policy?->id,
                     'updated_at' => now(),
-                ] + ProcurementService::settingsFor($request, $requestPolicy));
+                ] + ProcurementService::settingsFor($request, $policy));
             return;
         }
 
-        DB::table('ip_requests')->insert($policy->purchaseSettings() + [
+        $this->createRequest($order, $policy, 'paid');
+    }
+
+    private function createRequest(Order $order, FulfillmentPolicy $policy, string $status, array $location = []): void
+    {
+        DB::table('ip_requests')->insert($location + $policy->purchaseSettings() + [
             'policy_id' => $policy->id,
             'id' => (string) Str::uuid(),
             'user_id' => $order->user_id,
             'order_id' => $order->id,
             'trade_no' => $order->trade_no,
             'amount_cents' => $order->total_amount,
-            'status' => 'paid',
+            'status' => $status,
             'created_at' => now(),
             'updated_at' => now(),
         ]);
@@ -115,7 +135,11 @@ class FulfillmentService
                 $this->fulfill($jobId, automatic: true);
             } catch (\Throwable $e) {
                 DB::table('ip_fulfillment_jobs')->where('id', $jobId)->where('status', 'pending')
-                    ->update(['status' => 'failed', 'last_error' => '开通未完成，请核对采购记录与入口配置', 'updated_at' => now()]);
+                    ->update([
+                        'status' => 'failed', 'last_error' => '开通未完成，请核对采购记录与入口配置',
+                        'ingress_host' => null, 'ingress_port' => null, 'ingress_server_port' => null,
+                        'ingress_machine_id' => null, 'updated_at' => now(),
+                    ]);
                 Log::warning('Dedicated IP fulfillment did not complete', [
                     'job_id' => $jobId,
                     'error_type' => $e::class,
@@ -319,6 +343,14 @@ class FulfillmentService
         }
 
         $this->lockMachine($template);
+        DB::table('ip_fulfillment_jobs')->where('status', 'failed')->whereNotNull('ingress_port')
+            ->where(fn ($query) => $query->where('ingress_host', $template->host)
+                ->when($template->machine_id !== null, fn ($query) => $query->orWhere('ingress_machine_id', $template->machine_id)))
+            ->whereNotIn('order_id', DB::table('ip_subscription_grants')->where('status', 'active')->select('order_id'))
+            ->update([
+                'ingress_host' => null, 'ingress_port' => null, 'ingress_server_port' => null,
+                'ingress_machine_id' => null, 'updated_at' => now(),
+            ]);
         [$usedPublic, $usedListen] = $this->usedPorts($template, $job->id);
         $previous = (int) $job->ingress_port;
         if ($job->ingress_host === $template->host

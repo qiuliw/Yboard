@@ -317,10 +317,7 @@ class SingBox extends AbstractProtocol
      */
     protected function adaptConfigForVersion(): void
     {
-        $coreVersion = $this->getSingBoxCoreVersion();
-        if (empty($coreVersion)) {
-            return;
-        }
+        $coreVersion = $this->getSingBoxCoreVersion() ?? '1.11.0';
 
         // >= 1.13.0: 移除已删除的 block/dns 出站
         if (version_compare($coreVersion, '1.13.0', '>=')) {
@@ -335,6 +332,13 @@ class SingBox extends AbstractProtocol
 
         // < 1.12.0: DNS type+server → 旧 address 格式
         if (version_compare($coreVersion, '1.12.0', '<')) {
+            if (isset($this->config['route']['default_domain_resolver'])) {
+                $bootstrap = $this->config['route']['default_domain_resolver'];
+                if (is_string($bootstrap)) {
+                    array_unshift($this->config['dns']['rules'], ['outbound' => ['any'], 'server' => $bootstrap]);
+                }
+                unset($this->config['route']['default_domain_resolver']);
+            }
             $this->convertDnsServersToLegacy();
         }
 
@@ -446,9 +450,17 @@ class SingBox extends AbstractProtocol
         if (!isset($this->config['inbounds'])) {
             return;
         }
+        $rules = $this->config['route']['rules'] ?? [];
+        $sniff = in_array(['action' => 'sniff'], $rules, true);
+        if ($sniff) {
+            $this->config['route']['rules'] = array_values(array_filter($rules, fn ($rule) => $rule !== ['action' => 'sniff']));
+        }
         foreach ($this->config['inbounds'] as &$inbound) {
             if ($inbound['type'] === 'tun') {
                 $inbound['endpoint_independent_nat'] = true;
+            }
+            if ($sniff) {
+                $inbound['sniff'] = true;
             }
             if (!empty($inbound['sniff'])) {
                 $inbound['sniff_override_destination'] = true;
