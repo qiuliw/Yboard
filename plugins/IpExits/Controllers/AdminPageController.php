@@ -8,6 +8,7 @@ use App\Models\ServerGroup;
 use Illuminate\Support\Facades\DB;
 use Plugin\IpExits\Models\FulfillmentPolicy;
 use Plugin\IpExits\Services\ProcurementService;
+use Plugin\IpExits\Services\WanzihkRequestException;
 
 class AdminPageController extends Controller
 {
@@ -45,6 +46,7 @@ class AdminPageController extends Controller
             $operation = json_decode($purchase->operation ?? '{}', true);
             $purchase->channel_metadata = $operation['channel_metadata'] ?? null;
             $purchase->failure = $this->purchaseFailure($purchase);
+            $purchase->status = $this->purchaseStatus($purchase->status, $purchase->failure);
             unset($purchase->operation, $purchase->result);
         }
         foreach ($jobs as $job) {
@@ -72,16 +74,18 @@ class AdminPageController extends Controller
             ->get(['id', 'provider_id', 'status', 'operation', 'result', 'created_at'])
             ->map(function ($job) use ($providerById) {
                 $operation = json_decode($job->operation ?? '{}', true);
+                $failure = $this->purchaseFailure($job);
+                $status = $this->purchaseStatus($job->status, $failure);
                 return [
                     'id' => $job->id, 'inventory_purchase' => true,
                     'provider_name' => $providerById->get($job->provider_id)?->name,
                     'purchase_country' => $operation['purchase']['country'] ?? null,
                     'purchase_city' => $operation['purchase']['city'] ?? null,
-                    'status' => $job->status, 'created_at' => $job->created_at,
+                    'status' => $status, 'created_at' => $job->created_at,
                     'purchase' => [
-                        'status' => $job->status,
+                        'status' => $status,
                         'channel_metadata' => $operation['channel_metadata'] ?? null,
-                        'failure' => $this->purchaseFailure($job),
+                        'failure' => $failure,
                     ],
                 ];
             });
@@ -104,5 +108,14 @@ class AdminPageController extends Controller
         }
 
         return array_intersect_key($result, array_flip(['message', 'vendor_code', 'http_status']));
+    }
+
+    private function purchaseStatus(string $status, ?array $failure): string
+    {
+        if ($status === 'unknown' && (int) ($failure['vendor_code'] ?? 0) === WanzihkRequestException::INSUFFICIENT_CREDIT) {
+            return 'failed';
+        }
+
+        return $status;
     }
 }

@@ -36,6 +36,9 @@ class ProcurementService
                 if ($previous->status === 'succeeded' && $request->resource_id) {
                     return [$previous->id, null, null];
                 }
+                if ($previous->status === 'failed') {
+                    throw new \RuntimeException('供应商采购失败，请查看失败记录');
+                }
 
                 throw new \RuntimeException('原采购结果需核对，请关联已购资源后继续');
             }
@@ -152,6 +155,8 @@ class ProcurementService
 
             $complete($node);
         } catch (\Throwable $e) {
+            $rejected = $e instanceof WanzihkRequestException
+                && $e->vendorCode === WanzihkRequestException::INSUFFICIENT_CREDIT;
             $failure = match (true) {
                 $e instanceof WanzihkRequestException => array_filter([
                     'message' => $e->getMessage(),
@@ -162,12 +167,15 @@ class ProcurementService
                 default => ['message' => '采购结果处理失败，请核对供应商库存和服务日志'],
             };
             DB::table('ip_jobs')->where('id', $job)->where('status', 'running')->update([
-                'status' => 'unknown',
+                'status' => $rejected ? 'failed' : 'unknown',
                 'result' => json_encode($failure, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE),
                 'updated_at' => now(),
             ]);
             Log::warning('IP procurement did not complete', ['job_id' => $job, 'error_type' => $e::class] + $failure);
-            throw new \RuntimeException('采购结果需核对，请勿重复付款或采购', previous: $e);
+            throw new \RuntimeException(
+                $rejected ? $failure['message'] : '采购处理失败，供应商结果尚未确认',
+                previous: $e,
+            );
         } finally {
             $channelMetadata['credit_snapshots']['after'] = $this->creditSnapshot($client, $job);
             $this->saveChannelMetadata($job, $channelMetadata);

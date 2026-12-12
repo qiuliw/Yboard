@@ -7,6 +7,8 @@ use Throwable;
 
 class WanzihkRequestException extends RuntimeException
 {
+    public const INSUFFICIENT_CREDIT = 2001;
+
     public function __construct(
         string $message,
         public readonly ?int $vendorCode = null,
