@@ -135,15 +135,19 @@ class FulfillmentService
             try {
                 $this->fulfill($jobId, automatic: true);
             } catch (\Throwable $e) {
+                $reason = $e::class === \RuntimeException::class
+                    ? $e->getMessage()
+                    : '开通未完成，请核对采购记录与入口配置';
                 DB::table('ip_fulfillment_jobs')->where('id', $jobId)->where('status', 'pending')
                     ->update([
-                        'status' => 'failed', 'last_error' => '开通未完成，请核对采购记录与入口配置',
+                        'status' => 'failed', 'last_error' => $reason,
                         'ingress_host' => null, 'ingress_port' => null, 'ingress_server_port' => null,
                         'ingress_machine_id' => null, 'updated_at' => now(),
                     ]);
                 Log::warning('Dedicated IP fulfillment did not complete', [
                     'job_id' => $jobId,
                     'error_type' => $e::class,
+                    'reason' => $reason,
                 ]);
             }
         }

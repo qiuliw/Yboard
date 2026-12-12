@@ -152,11 +152,21 @@ class ProcurementService
 
             $complete($node);
         } catch (\Throwable $e) {
+            $failure = match (true) {
+                $e instanceof WanzihkRequestException => array_filter([
+                    'message' => $e->getMessage(),
+                    'vendor_code' => $e->vendorCode,
+                    'http_status' => $e->httpStatus,
+                ], static fn ($value) => $value !== null),
+                $e::class === \RuntimeException::class => ['message' => $e->getMessage()],
+                default => ['message' => '采购结果处理失败，请核对供应商库存和服务日志'],
+            };
             DB::table('ip_jobs')->where('id', $job)->where('status', 'running')->update([
                 'status' => 'unknown',
-                'result' => json_encode(['message' => '请同步供应商并核对原采购结果']),
+                'result' => json_encode($failure, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE),
                 'updated_at' => now(),
             ]);
+            Log::warning('IP procurement did not complete', ['job_id' => $job, 'error_type' => $e::class] + $failure);
             throw new \RuntimeException('采购结果需核对，请勿重复付款或采购', previous: $e);
         } finally {
             $channelMetadata['credit_snapshots']['after'] = $this->creditSnapshot($client, $job);

@@ -34,6 +34,11 @@
   const requestNumber = item => item.inventory_purchase
     ? `库存采购 · ${item.id.slice(0, 8)}`
     : item.trade_no || item.id.slice(0, 8);
+  const purchaseFailureText = failure => failure ? [
+    failure.message,
+    failure.vendor_code != null ? `供应商错误码 ${failure.vendor_code}` : null,
+    failure.http_status && failure.http_status !== 200 ? `HTTP ${failure.http_status}` : null,
+  ].filter(Boolean).join(' · ') : '';
   const providerOptions = data => data.providers.filter(provider =>
     Number(provider.enabled) === 1 && Object.hasOwn(data.providerTypes, provider.kind)
   );
@@ -118,7 +123,9 @@
         return {
           title: '采购详情',
           description: [requestNumber(item), item.provider_name].filter(Boolean).join(' · '),
-          creditSnapshots: item.purchase.channel_metadata.credit_snapshots,
+          purchaseDetails: true,
+          failure: purchaseFailureText(item.purchase.failure),
+          creditSnapshots: item.purchase.channel_metadata?.credit_snapshots,
         };
       case 'inventory-purchase': {
         const providers = options(providerOptions(data));
@@ -231,10 +238,11 @@
     const h = react.createElement;
     return h(ui.Dialog, {open: true, onOpenChange: opened => { if (!opened) onClose(); }},
       h(ui.DialogPanel, {title: dialog.title, description: dialog.description, showFooter: false},
-        h('h3', {className: 'text-sm font-medium'}, '渠道附加信息'),
+        dialog.failure ? h('p', {className: 'text-sm text-destructive'}, dialog.failure) : null,
+        dialog.creditSnapshots ? h('h3', {className: 'text-sm font-medium'}, '渠道附加信息') : null,
         h('div', {className: 'grid gap-4 sm:grid-cols-2'},
           [['before', '采购前'], ['after', '采购后']].map(([phase, title]) => {
-            const snapshot = dialog.creditSnapshots[phase];
+            const snapshot = dialog.creditSnapshots?.[phase];
             if (!snapshot) return null;
             const amount = snapshot.currency && new Intl.NumberFormat('zh-CN', {style: 'currency', currency: snapshot.currency});
             return h('section', {key: phase, className: 'space-y-1.5'},
@@ -307,10 +315,10 @@
             cell('状态', showStatus, state),
             cell('采购结果', item => {
               const status = item.purchase && state(item.purchase);
-              return item.purchase?.channel_metadata?.credit_snapshots
+              return item.purchase?.failure || item.purchase?.channel_metadata?.credit_snapshots
                 ? details(status, () => open('purchase-details', item))
                 : status;
-            }, item => item.purchase && state(item.purchase)),
+            }, item => item.purchase && [state(item.purchase), purchaseFailureText(item.purchase.failure)].join(' ')),
             actions(item => {
               if (item.inventory_purchase) return null;
               if (!item.purchase && !item.resource_id && ['paid', 'fulfilling'].includes(item.status)) {
@@ -351,7 +359,7 @@
             cell('订单', item => item.trade_no || item.order_id),
             cell('套餐', item => item.plan_name),
             cell('状态', showStatus, state),
-            cell('处理结果', item => item.last_error),
+            cell('处理结果', item => purchaseFailureText(item.purchase_failure) || item.last_error),
             actions(item => {
               if (!item.policy_id) return null;
               if (['failed', 'awaiting_resource', 'blocked'].includes(item.status)) {
@@ -555,7 +563,7 @@
           )
         ),
       ) : loading ? h('div', {role: 'status', className: 'rounded-md border p-6 text-sm text-muted-foreground'}, '正在加载…') : null,
-      dialog?.creditSnapshots ? h(PurchaseDetails, {react, ui, dialog, onClose: close}) : dialog ? h(Editor, {
+      dialog?.purchaseDetails ? h(PurchaseDetails, {react, ui, dialog, onClose: close}) : dialog ? h(Editor, {
         react, ui, dialog, busy, error: dialogError, onClose: close,
         onSave: body => run(dialog.path, dialog.method ?? 'PUT', body, dialog.success),
       }) : null,

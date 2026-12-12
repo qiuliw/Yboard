@@ -37,13 +37,18 @@ class AdminPageController extends Controller
             ->leftJoin('v2_order as panel_order', 'panel_order.id', '=', 'job.order_id')
             ->orderByDesc('job.created_at')->limit(100)
             ->get(['job.id', 'job.order_id', 'panel_order.trade_no', 'job.status', 'job.last_error',
-                'plan.name as plan_name', 'request.resource_id', 'request.policy_id']);
-        $purchaseJobs = DB::table('ip_jobs')->whereIn('request_id', $requests->pluck('id'))
-            ->orderByDesc('created_at')->get(['request_id', 'status', 'provider_id', 'operation'])->unique('request_id')->keyBy('request_id');
+                'plan.name as plan_name', 'request.resource_id', 'request.policy_id', 'request.id as request_id']);
+        $requestIds = $requests->pluck('id')->merge($jobs->pluck('request_id')->filter())->unique();
+        $purchaseJobs = DB::table('ip_jobs')->whereIn('request_id', $requestIds)
+            ->orderByDesc('created_at')->get(['request_id', 'status', 'provider_id', 'operation', 'result'])->unique('request_id')->keyBy('request_id');
         foreach ($purchaseJobs as $purchase) {
             $operation = json_decode($purchase->operation ?? '{}', true);
             $purchase->channel_metadata = $operation['channel_metadata'] ?? null;
-            unset($purchase->operation);
+            $purchase->failure = $this->purchaseFailure($purchase);
+            unset($purchase->operation, $purchase->result);
+        }
+        foreach ($jobs as $job) {
+            $job->purchase_failure = $purchaseJobs->get($job->request_id)?->failure;
         }
         $policyById = $policies->keyBy('id');
         $providerById = $providers->keyBy('id');
@@ -64,7 +69,7 @@ class AdminPageController extends Controller
         }
 
         $inventoryPurchases = DB::table('ip_jobs')->whereNull('request_id')->orderByDesc('created_at')->limit(50)
-            ->get(['id', 'provider_id', 'status', 'operation', 'created_at'])
+            ->get(['id', 'provider_id', 'status', 'operation', 'result', 'created_at'])
             ->map(function ($job) use ($providerById) {
                 $operation = json_decode($job->operation ?? '{}', true);
                 return [
@@ -73,7 +78,11 @@ class AdminPageController extends Controller
                     'purchase_country' => $operation['purchase']['country'] ?? null,
                     'purchase_city' => $operation['purchase']['city'] ?? null,
                     'status' => $job->status, 'created_at' => $job->created_at,
-                    'purchase' => ['status' => $job->status, 'channel_metadata' => $operation['channel_metadata'] ?? null],
+                    'purchase' => [
+                        'status' => $job->status,
+                        'channel_metadata' => $operation['channel_metadata'] ?? null,
+                        'failure' => $this->purchaseFailure($job),
+                    ],
                 ];
             });
         $requests = $requests->concat($inventoryPurchases)->sortByDesc('created_at')->take(50)->values();
@@ -81,5 +90,19 @@ class AdminPageController extends Controller
         return $this->success(compact(
             'nodes', 'sharedGroups', 'policies', 'providers', 'providerTypes', 'requests', 'inventory', 'jobs'
         ))->header('Cache-Control', 'private, no-store');
+    }
+
+    private function purchaseFailure(object $purchase): ?array
+    {
+        if (!in_array($purchase->status, ['unknown', 'failed'], true)) {
+            return null;
+        }
+
+        $result = json_decode($purchase->result ?? '{}', true);
+        if (!is_string($result['message'] ?? null)) {
+            return null;
+        }
+
+        return array_intersect_key($result, array_flip(['message', 'vendor_code', 'http_status']));
     }
 }
