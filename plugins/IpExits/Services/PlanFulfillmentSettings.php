@@ -2,6 +2,7 @@
 
 namespace Plugin\IpExits\Services;
 
+use App\Exceptions\ApiException;
 use App\Models\Plan;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Validation\Rule;
@@ -38,14 +39,52 @@ class PlanFulfillmentSettings
         foreach ($plans as $plan) {
             $countries = $bindings->get($plan->id)?->countries ?? [];
             if ($countries) {
-                $plan->setAttribute('ip_countries', array_map(fn ($country) => [
-                    'code' => $country['code'],
-                    'name' => $country['name'] ?? self::COUNTRY_NAMES[$country['code']] ?? $country['code'],
-                ], $countries));
+                $plan->setAttribute('ip_countries', array_map(function ($country) use ($plan) {
+                    $prices = [];
+                    foreach (Plan::LEGACY_PERIOD_MAPPING as $legacy => $period) {
+                        if ($period !== Plan::PERIOD_RESET_TRAFFIC && isset($plan->prices[$period], $country['prices'][$period])) {
+                            $prices[$legacy] = $this->priceInCents($country['prices'][$period]);
+                        }
+                    }
+
+                    return [
+                        'code' => $country['code'],
+                        'name' => $country['name'] ?? self::COUNTRY_NAMES[$country['code']] ?? $country['code'],
+                    ] + ($prices ? ['prices' => $prices] : []);
+                }, $countries));
             }
         }
 
         return $plans;
+    }
+
+    public function basePrice(int $price, Plan $plan, string $period, array $options): int
+    {
+        if ($period === Plan::PERIOD_RESET_TRAFFIC) {
+            return $price;
+        }
+
+        $binding = PlanOption::whereKey($plan->id)->lockForUpdate()->first();
+        $choice = self::countryChoice($binding, $options['ip_country'] ?? null);
+        $override = $choice['prices'][$period] ?? null;
+
+        return $override === null ? $price : $this->priceInCents($override);
+    }
+
+    public static function countryChoice(?PlanOption $binding, ?string $code): ?array
+    {
+        $countries = collect($binding?->countries ?? []);
+        if ($code === null && $countries->isEmpty()) {
+            return null;
+        }
+
+        $choice = $code === null && $countries->count() === 1
+            ? $countries->first() : $countries->firstWhere('code', $code);
+        if (!$choice) {
+            throw new ApiException('请选择该套餐支持的国家或地区', 422);
+        }
+
+        return $choice;
     }
 
     public function rules(array $rules): array
@@ -54,10 +93,13 @@ class PlanFulfillmentSettings
             'sometimes', 'nullable', 'integer', Rule::exists(FulfillmentPolicy::class, 'id'),
         ];
         $rules['hooks.ip_countries'] = ['sometimes', 'array', 'max:50'];
-        $rules['hooks.ip_countries.*'] = ['array:code,name,city'];
+        $rules['hooks.ip_countries.*'] = ['array:code,name,city,prices'];
         $rules['hooks.ip_countries.*.code'] = ['required', 'string', 'regex:/^[A-Z]{2}$/D', 'distinct'];
         $rules['hooks.ip_countries.*.name'] = ['nullable', 'string', 'max:64'];
         $rules['hooks.ip_countries.*.city'] = ['nullable', 'string', 'max:128'];
+        $periods = array_diff(array_keys(Plan::getAvailablePeriods()), [Plan::PERIOD_RESET_TRAFFIC]);
+        $rules['hooks.ip_countries.*.prices'] = ['sometimes', 'array:' . implode(',', $periods)];
+        $rules['hooks.ip_countries.*.prices.*'] = ['nullable', 'numeric', 'min:0.01', 'max:21474836.47', 'regex:/^\d+(?:\.\d{1,2})?$/D'];
         return $rules;
     }
 
@@ -85,5 +127,10 @@ class PlanFulfillmentSettings
             throw ValidationException::withMessages(['hooks.ip_countries' => '请为每个选项填写供应商使用的城市名称']);
         }
         $binding->fill(['fulfillment_policy_id' => $policyId, 'countries' => array_values($countries)])->save();
+    }
+
+    private function priceInCents(int|float|string $price): int
+    {
+        return (int) round((float) $price * 100);
     }
 }

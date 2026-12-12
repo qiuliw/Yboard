@@ -83,13 +83,16 @@ class OrderService
             }
 
             $newPeriod = PlanService::getPeriodKey($period);
+            $basePrice = HookManager::filter(
+                'order.create.base_price', (int) (optional($plan->prices)[$newPeriod] * 100), $plan, $newPeriod, $options,
+            );
 
             $order = new Order([
                 'user_id' => $user->id,
                 'plan_id' => $plan->id,
                 'period' => $newPeriod,
                 'trade_no' => Helper::generateOrderNo(),
-                'total_amount' => (int) (optional($plan->prices)[$newPeriod] * 100),
+                'total_amount' => $basePrice,
             ]);
 
             $orderService = new self($order);

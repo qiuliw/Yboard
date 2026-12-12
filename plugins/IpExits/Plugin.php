@@ -21,6 +21,7 @@ class Plugin extends AbstractPlugin
         $this->filter('public.plan.fetch', $settings->populatePublic(...));
         $this->filter('admin.plan.fetch', $settings->populate(...));
         $this->filter('admin.plan.save.rules', $settings->rules(...));
+        $this->filter('order.create.base_price', $settings->basePrice(...));
         $this->listen('admin.plan.saved', $settings->save(...));
         $fulfillment = app(FulfillmentService::class);
         $this->listen('order.create.options', fn (array $payload) => $fulfillment->reserveOrder(

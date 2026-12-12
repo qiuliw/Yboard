@@ -26,11 +26,9 @@ class FulfillmentService
 
         $binding = PlanOption::whereKey($order->plan_id)->lockForUpdate()->first();
         $policy = $binding?->fulfillmentPolicy;
-        $countries = collect($binding?->countries ?? []);
-        if ($country !== null || $countries->isNotEmpty()) {
-            $choice = $country === null && $countries->count() === 1
-                ? $countries->first() : $countries->firstWhere('code', $country);
-            if (!$policy || !$choice) {
+        $choice = PlanFulfillmentSettings::countryChoice($binding, $country);
+        if ($choice !== null) {
+            if (!$policy) {
                 throw new ApiException('请选择该套餐支持的国家或地区', 422);
             }
             $this->createRequest($order, $policy, 'awaiting_payment', [

@@ -2,6 +2,10 @@
   const api = '/api/v1/ip-exits';
   const policyField = 'hooks.ip_fulfillment_policy_id';
   const countryField = 'hooks.ip_countries';
+  const pricePeriods = {
+    monthly: '月付', quarterly: '季付', half_yearly: '半年付', yearly: '年付',
+    two_yearly: '两年付', three_yearly: '三年付', onetime: '一次性',
+  };
 
   async function request(path, {method = "GET", body, signal} = {}) {
     let authorization;
@@ -49,6 +53,8 @@
     const element = react.createElement;
     const policyId = form.watch(policyField);
     const policy = policies?.find(item => Number(item.id) === Number(policyId));
+    const basePrices = form.watch('prices') ?? {};
+    const enabledPeriods = Object.entries(pricePeriods).filter(([period]) => Number(basePrices[period]) > 0);
     return element(react.Fragment, null, element(ui.Field, {
       control: form.control,
       name: policyField,
@@ -85,7 +91,8 @@
             element(ui.Label, null, '可选国家或地区'),
             element(ui.Button, {type: 'button', variant: 'outline', size: 'sm', disabled: countries.length >= 50,
               onClick: () => field.onChange([...countries, {code: '', name: '', city: ''}])}, '添加国家或地区')),
-          ...countries.map((country, index) => element('div', {key: index, className: 'grid grid-cols-[5rem_1fr_auto] gap-2 md:grid-cols-[6rem_1fr_1fr_auto]'},
+          ...countries.map((country, index) => element('div', {key: index, className: 'space-y-2 rounded-md border p-3'},
+            element('div', {className: 'grid grid-cols-[5rem_1fr_auto] gap-2 md:grid-cols-[6rem_1fr_1fr_auto]'},
             element('input', {className: inputClass, 'aria-label': `第 ${index + 1} 项国家代码`, placeholder: 'JP',
               maxLength: 2, value: country.code, onChange: event => update(index, 'code', event.target.value.toUpperCase())}),
             element('input', {className: inputClass, 'aria-label': `第 ${index + 1} 项显示名称`, placeholder: '显示名称（可选）',
@@ -95,7 +102,21 @@
               maxLength: 128, value: country.city ?? '', onChange: event => update(index, 'city', event.target.value)}),
             element(ui.Button, {className: 'col-start-3 row-start-1 md:col-auto md:row-auto', type: 'button', variant: 'ghost', size: 'sm',
               'aria-label': `移除第 ${index + 1} 项`,
-              onClick: () => field.onChange(countries.filter((_, position) => position !== index))}, '移除'),
+              onClick: () => field.onChange(countries.filter((_, position) => position !== index))}, '移除')),
+            enabledPeriods.length ? element('fieldset', {className: 'grid grid-cols-2 gap-2 sm:grid-cols-3'},
+              element('legend', {className: 'mb-1 text-xs text-muted-foreground'}, '地区固定价（元），留空沿用套餐价'),
+              ...enabledPeriods.map(([period, label]) => element('label', {key: period, className: 'block space-y-1 text-xs'},
+                element('span', null, label),
+                element('input', {className: inputClass, type: 'number', min: '0.01', max: '21474836.47', step: '0.01',
+                  'aria-label': `第 ${index + 1} 项${label}价格`, placeholder: String(basePrices[period]),
+                  value: country.prices?.[period] ?? '', onChange: event => {
+                    const prices = {...country.prices};
+                    if (event.target.value === '') delete prices[period];
+                    else prices[period] = event.target.value;
+                    update(index, 'prices', prices);
+                  }}),
+              )),
+            ) : null,
           )),
           element(ui.Message),
         );
