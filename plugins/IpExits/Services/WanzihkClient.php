@@ -2,7 +2,9 @@
 
 namespace Plugin\IpExits\Services;
 
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
 
 /**
  * 简化接入 xside 同款 Wanzihk OpenAPI（采购 / 同步 / 库存）。
@@ -80,23 +82,52 @@ class WanzihkClient
             'Token' => $this->token,
         ], $extra);
 
-        $response = Http::timeout($timeout)
-            ->post(rtrim($this->base, '/') . '/' . $endpoint, $body);
-
-        if (!$response->successful()) {
-            throw new \RuntimeException('供应商请求失败，请稍后同步核对');
+        try {
+            $response = Http::timeout($timeout)->post(rtrim($this->base, '/') . '/' . $endpoint, $body);
+        } catch (ConnectionException $e) {
+            throw new WanzihkRequestException('连接供应商超时或中断', previous: $e);
         }
 
         $json = $response->json();
-        if (!is_array($json)) {
-            throw new \RuntimeException('供应商响应无效');
-        }
+        $code = filter_var($json['Code'] ?? null, FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE);
 
-        if ((int) ($json['Code'] ?? 0) !== 1000) {
-            throw new \RuntimeException('供应商拒绝请求，请核对余额、库存和账号');
+        if (!$response->successful() || $code !== 1000) {
+            $reason = match (true) {
+                $code === 2001 => '供应商额度不足',
+                !$response->successful() => '供应商请求失败',
+                $code === null => '供应商响应缺少有效错误码',
+                default => '供应商拒绝请求',
+            };
+            $message = $this->safeMessage($json['Message'] ?? $json['Msg'] ?? $json['message'] ?? $json['msg'] ?? null);
+            if ($message !== '' && $message !== $reason) {
+                $reason .= ' · ' . $message;
+            }
+
+            throw new WanzihkRequestException($reason, $code, $response->status());
         }
 
         return $includeEnvelope ? $json : ($json['Data'] ?? []);
+    }
+
+    private function safeMessage(mixed $message): string
+    {
+        if (!is_string($message)) {
+            return '';
+        }
+
+        $message = str_replace([$this->userId, $this->token], '[已隐藏]', $message);
+        $message = preg_replace(
+            '~((?:password|passwd|token|username|user[_-]?id|api[_-]?key|secret)\s*[:=]\s*)\S+~iu',
+            '$1[已隐藏]',
+            $message,
+        ) ?? '';
+        $message = preg_replace(
+            '~https?://\S+|\b(?:\d{1,3}\.){3}\d{1,3}\b|[^\s@]+@[^\s@]+|[a-zA-Z0-9_+/=-]{24,}~u',
+            '[已隐藏]',
+            $message,
+        ) ?? '';
+
+        return Str::limit(Str::squish(strip_tags($message)), 200);
     }
 
     private function creditCents(mixed $amount): int

@@ -12,6 +12,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Plugin\IpExits\Plugin;
 use Plugin\IpExits\Services\FulfillmentService;
 use Plugin\IpExits\Services\ProcurementService;
@@ -103,18 +104,40 @@ class SharedIpProcurementTest extends TestCase
         $this->assertDatabaseMissing('v2_server', ['id' => $node->id]);
     }
 
-    public function test_unknown_inventory_purchase_is_recorded_and_never_repeated_on_retry(): void
+    public static function uncertainPurchases(): array
     {
+        return [
+            'vendor rejected purchase' => [
+                ['Code' => 2001, 'Message' => 'Insufficient credit. token=fixture'], 200,
+                ['message' => '供应商额度不足 · Insufficient credit. token=[已隐藏]', 'vendor_code' => 2001, 'http_status' => 200],
+            ],
+            'vendor returned a server error' => [
+                null, 503, ['message' => '供应商请求失败', 'http_status' => 503],
+            ],
+        ];
+    }
+
+    #[DataProvider('uncertainPurchases')]
+    public function test_unknown_inventory_purchase_is_recorded_and_never_repeated_on_retry(
+        ?array $response,
+        int $status,
+        array $failure,
+    ): void {
         Sanctum::actingAs(new User(['is_admin' => true]));
         Http::fake([
             'https://api.wanzihk.com/api/N1/OpenApiCredit' => Http::response(['Code' => 1000, 'Data' => ['Limit' => 4, 'Used' => 56]]),
-            'https://api.wanzihk.com/api/N1/OpenApiPurchase' => Http::response(null, 503),
+            'https://api.wanzihk.com/api/N1/OpenApiPurchase' => Http::response($response, $status),
         ]);
         $purchaseId = (string) Str::uuid();
         $payload = $this->payload($this->provider(), $purchaseId);
         $this->postJson('/api/v1/ip-exits/inventory/purchase', $payload)->assertStatus(409);
         $this->postJson('/api/v1/ip-exits/inventory/purchase', $payload)->assertStatus(409);
         $this->assertDatabaseHas('ip_jobs', ['id' => $purchaseId, 'status' => 'unknown']);
+        $result = DB::table('ip_jobs')->where('id', $purchaseId)->value('result');
+        $this->assertSame($failure, json_decode($result, true, flags: JSON_THROW_ON_ERROR));
+        $this->getJson('/api/v1/ip-exits/admin-data')->assertOk()
+            ->assertJsonPath('data.requests.0.purchase.failure', $failure)
+            ->assertJsonPath('data.requests.0.purchase.channel_metadata.credit_snapshots.before.balance_cents', 400);
         $this->assertDatabaseCount('ip_resources', 0);
         Http::assertSentCount(3);
     }
