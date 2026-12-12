@@ -30,6 +30,8 @@
     available: '在库',
     shared: '已加入共享池',
   };
+  const historyStages = {order: '订单', purchase: '采购', fulfillment: '履约'};
+  const historyStates = {running: '已发起', retried: '已重新排队', resolved: '已关联原采购'};
   const region = item => [item.country, item.city].filter(Boolean).join(' ') || '—';
   const requestNumber = item => item.inventory_purchase
     ? `库存采购 · ${item.id.slice(0, 8)}`
@@ -123,10 +125,21 @@
         return {
           title: '采购详情',
           description: [requestNumber(item), item.provider_name].filter(Boolean).join(' · '),
-          purchaseDetails: true,
+          operationDetails: true,
+          historyPath: item.order_id
+            ? endpoint('/history/orders', item.order_id)
+            : endpoint('/history/purchases', item.inventory_purchase ? item.id : item.purchase.id),
           failure: purchaseFailureText(item.purchase.failure),
           resultUnconfirmed: item.purchase.status === 'unknown',
           creditSnapshots: item.purchase.channel_metadata?.credit_snapshots,
+        };
+      case 'fulfillment-details':
+        return {
+          title: '履约记录',
+          description: [item.trade_no || item.order_id, item.plan_name].filter(Boolean).join(' · '),
+          operationDetails: true,
+          historyPath: endpoint('/history/orders', item.order_id),
+          failure: purchaseFailureText(item.purchase_failure) || item.last_error,
         };
       case 'inventory-purchase': {
         const providers = options(providerOptions(data));
@@ -235,14 +248,58 @@
       )));
   }
 
-  function PurchaseDetails({react, ui, dialog, onClose}) {
+  async function copyError(ui, detail) {
+    try {
+      await navigator.clipboard.writeText(detail);
+      ui.toast.success('已复制错误');
+    } catch {
+      ui.toast.error('复制失败，可直接选中文字。');
+    }
+  }
+
+  function OperationTimeline({react, ui, path}) {
+    const h = react.createElement;
+    const [events, setEvents] = react.useState(null);
+    const [error, setError] = react.useState('');
+
+    react.useEffect(() => {
+      const controller = new AbortController();
+      request(path, {signal: controller.signal}).then(records => {
+        if (!controller.signal.aborted) setEvents(records);
+      }).catch(failure => {
+        if (!controller.signal.aborted) setError(failure.message);
+      });
+      return () => controller.abort();
+    }, [path]);
+
+    return h('section', {className: 'space-y-2'},
+      h('h3', {className: 'text-sm font-medium'}, '操作记录'),
+      error ? h('p', {className: 'text-sm text-destructive', role: 'alert'}, error)
+        : !events?.length ? h('p', {className: 'text-sm text-muted-foreground'}, events ? '暂无记录' : '正在读取记录…')
+          : h('ol', {className: 'max-h-64 divide-y overflow-y-auto'}, events.map(event => {
+            const title = `${historyStages[event.stage]} · ${historyStates[event.status] ?? states[event.status] ?? event.status}`;
+            const detail = purchaseFailureText(event);
+            const time = new Date(event.created_at).toLocaleString('zh-CN');
+            return h('li', {key: event.id, className: 'space-y-1 py-2 text-sm'},
+              h('div', {className: 'flex flex-wrap items-center justify-between gap-x-3'},
+                h('span', {className: 'font-medium'}, title),
+                h('time', {className: 'text-xs text-muted-foreground', dateTime: event.created_at}, time)),
+              detail ? h('p', {className: 'break-words text-muted-foreground'}, detail) : null,
+              detail ? h(ui.Button, {variant: 'link', size: 'sm', className: 'h-auto px-0',
+                onClick: () => copyError(ui, [time, title, detail, event.purchase_job_id].filter(Boolean).join('\n'))}, '复制错误') : null,
+            );
+          })),
+    );
+  }
+
+  function OperationDetails({react, ui, dialog, onClose}) {
     const h = react.createElement;
     return h(ui.Dialog, {open: true, onOpenChange: opened => { if (!opened) onClose(); }},
       h(ui.DialogPanel, {title: dialog.title, description: dialog.description, showFooter: false},
         dialog.failure ? h('p', {className: 'text-sm text-destructive'}, dialog.failure) : null,
         dialog.resultUnconfirmed ? h('p', {className: 'text-sm text-muted-foreground'}, '上游扣款和采购结果尚未确认。') : null,
         dialog.creditSnapshots ? h('h3', {className: 'text-sm font-medium'}, '渠道附加信息') : null,
-        h('div', {className: 'grid gap-4 sm:grid-cols-2'},
+        dialog.creditSnapshots ? h('div', {className: 'grid gap-4 sm:grid-cols-2'},
           [['before', '采购前'], ['after', '采购后']].map(([phase, title]) => {
             const snapshot = dialog.creditSnapshots?.[phase];
             if (!snapshot) return null;
@@ -256,7 +313,8 @@
               ) : h('p', {className: 'text-muted-foreground'}, '采集失败'),
             );
           }),
-        ),
+        ) : null,
+        h(OperationTimeline, {key: dialog.historyPath, react, ui, path: dialog.historyPath}),
         h('div', {className: 'flex justify-end'}, h(ui.Button, {variant: 'outline', size: 'sm', onClick: onClose}, '关闭')),
       ),
     );
@@ -316,10 +374,7 @@
             cell('地区', item => region({country: item.purchase_country, city: item.purchase_city})),
             cell('状态', showStatus, state),
             cell('采购结果', item => {
-              const status = item.purchase && state(item.purchase);
-              return item.purchase?.failure || item.purchase?.channel_metadata?.credit_snapshots
-                ? details(status, () => open('purchase-details', item))
-                : status;
+              return item.purchase ? details(state(item.purchase), () => open('purchase-details', item)) : null;
             }, item => item.purchase && [state(item.purchase), purchaseFailureText(item.purchase.failure)].join(' ')),
             actions(item => {
               if (item.inventory_purchase) return null;
@@ -361,7 +416,10 @@
             cell('订单', item => item.trade_no || item.order_id),
             cell('套餐', item => item.plan_name),
             cell('状态', showStatus, state),
-            cell('处理结果', item => purchaseFailureText(item.purchase_failure) || item.last_error),
+            cell('处理结果', item => {
+              const error = purchaseFailureText(item.purchase_failure) || item.last_error;
+              return details(error || '查看记录', () => open('fulfillment-details', item));
+            }, item => purchaseFailureText(item.purchase_failure) || item.last_error),
             actions(item => {
               if (!item.policy_id) return null;
               if (['failed', 'awaiting_resource', 'blocked'].includes(item.status)) {
@@ -426,8 +484,8 @@
     const more = (label, onSelect, options) => h(ActionMenu, {key: label, react, ui, label, onSelect, busy, ...options});
     const badge = (label, variant = 'secondary') => h(ui.Badge, {variant}, label);
     const details = (label, onClick) => h(ui.Button, {
-      variant: 'link', size: 'sm', className: 'h-auto px-0 underline', onClick, 'aria-haspopup': 'dialog',
-      'aria-label': `${label}，查看采购详情`, title: '查看采购详情',
+      variant: 'link', size: 'sm', className: 'h-auto whitespace-normal px-0 text-left underline',
+      onClick, 'aria-haspopup': 'dialog', title: '查看操作记录',
     }, label);
     const config = describeTable(tab, data, open, run, {edit, remove, more, badge, details});
     const columns = config.columns.map(({name, get, filter, actions}) => actions ? {
@@ -565,7 +623,7 @@
           )
         ),
       ) : loading ? h('div', {role: 'status', className: 'rounded-md border p-6 text-sm text-muted-foreground'}, '正在加载…') : null,
-      dialog?.purchaseDetails ? h(PurchaseDetails, {react, ui, dialog, onClose: close}) : dialog ? h(Editor, {
+      dialog?.operationDetails ? h(OperationDetails, {react, ui, dialog, onClose: close}) : dialog ? h(Editor, {
         react, ui, dialog, busy, error: dialogError, onClose: close,
         onSave: body => run(dialog.path, dialog.method ?? 'PUT', body, dialog.success),
       }) : null,

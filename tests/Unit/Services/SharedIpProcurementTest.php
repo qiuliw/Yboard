@@ -141,6 +141,13 @@ class SharedIpProcurementTest extends TestCase
             ->assertJsonPath('data.requests.0.purchase.status', $expectedStatus)
             ->assertJsonPath('data.requests.0.purchase.failure', $failure)
             ->assertJsonPath('data.requests.0.purchase.channel_metadata.credit_snapshots.before.balance_cents', 400);
+        $this->getJson("/api/v1/ip-exits/history/purchases/{$purchaseId}")->assertOk()
+            ->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.status', 'failed')
+            ->assertJsonPath('data.0.message', $failure['message'])
+            ->assertJsonPath('data.0.vendor_code', $failure['vendor_code'] ?? null)
+            ->assertJsonPath('data.0.http_status', $status)
+            ->assertJsonPath('data.1.status', 'running');
         if ($expectedStatus === 'failed') {
             DB::table('ip_jobs')->where('id', $purchaseId)->update(['status' => 'unknown']);
             $this->getJson('/api/v1/ip-exits/admin-data')->assertOk()

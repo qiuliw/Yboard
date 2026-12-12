@@ -65,6 +65,7 @@ class ProcurementService
                 'created_at' => now(),
                 'updated_at' => now(),
             ]);
+            OperationHistory::purchase($job, 'running');
             DB::table('ip_requests')->where('id', $requestId)->update($purchase + [
                 'status' => 'fulfilling', 'updated_at' => now(),
             ]);
@@ -113,6 +114,7 @@ class ProcurementService
                 'operation' => json_encode(['purchase' => $purchase], JSON_THROW_ON_ERROR),
                 'status' => 'running', 'created_at' => now(), 'updated_at' => now(),
             ]);
+            OperationHistory::purchase($jobId, 'running');
 
             return $provider;
         });
@@ -166,11 +168,17 @@ class ProcurementService
                 $e::class === \RuntimeException::class => ['message' => $e->getMessage()],
                 default => ['message' => '采购结果处理失败，请核对供应商库存和服务日志'],
             };
-            DB::table('ip_jobs')->where('id', $job)->where('status', 'running')->update([
-                'status' => $rejected ? 'failed' : 'unknown',
-                'result' => json_encode($failure, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE),
-                'updated_at' => now(),
-            ]);
+            DB::transaction(function () use ($job, $rejected, $failure) {
+                $time = now()->toDateTimeString();
+                $updated = DB::table('ip_jobs')->where('id', $job)->where('status', 'running')->update([
+                    'status' => $rejected ? 'failed' : 'unknown',
+                    'result' => json_encode($failure, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE),
+                    'updated_at' => $time,
+                ]);
+                if ($updated) {
+                    OperationHistory::purchase($job, 'failed', $failure, $time);
+                }
+            });
             Log::warning('IP procurement did not complete', ['job_id' => $job, 'error_type' => $e::class] + $failure);
             throw new \RuntimeException(
                 $rejected ? $failure['message'] : '采购处理失败，供应商结果尚未确认',
@@ -224,7 +232,8 @@ class ProcurementService
             DB::table('ip_resources')->where('id', $resourceId)->update([
                 'purchase_request_id' => $requestId, 'status' => 'reserved', 'updated_at' => now(),
             ]);
-            $this->completePurchase($requestId, $job->id, $resourceId);
+            OperationHistory::preservePurchaseFailure($job);
+            $this->completePurchase($requestId, $job->id, $resourceId, 'resolved');
         });
     }
 
@@ -325,18 +334,19 @@ class ProcurementService
         return $id;
     }
 
-    private function completePurchase(string $requestId, string $job, string $resource): void
+    private function completePurchase(string $requestId, string $job, string $resource, string $event = 'succeeded'): void
     {
         DB::table('ip_requests')->where('id', $requestId)->update([
             'resource_id' => $resource, 'status' => 'fulfilling', 'updated_at' => now(),
         ]);
-        $this->recordPurchaseResult($job, $resource);
+        $this->recordPurchaseResult($job, $resource, $event);
     }
 
-    private function recordPurchaseResult(string $job, string $resource): void
+    private function recordPurchaseResult(string $job, string $resource, string $event = 'succeeded'): void
     {
         DB::table('ip_jobs')->where('id', $job)->update([
             'status' => 'succeeded', 'result' => json_encode(['resource_id' => $resource]), 'updated_at' => now(),
         ]);
+        OperationHistory::purchase($job, $event);
     }
 }

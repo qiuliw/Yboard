@@ -7,11 +7,22 @@ use App\Models\Server;
 use App\Models\ServerGroup;
 use Illuminate\Support\Facades\DB;
 use Plugin\IpExits\Models\FulfillmentPolicy;
+use Plugin\IpExits\Services\OperationHistory;
 use Plugin\IpExits\Services\ProcurementService;
 use Plugin\IpExits\Services\WanzihkRequestException;
 
 class AdminPageController extends Controller
 {
+    public function orderHistory(int $orderId)
+    {
+        return $this->success(OperationHistory::forOrder($orderId))->header('Cache-Control', 'private, no-store');
+    }
+
+    public function purchaseHistory(string $jobId)
+    {
+        return $this->success(OperationHistory::forPurchase($jobId))->header('Cache-Control', 'private, no-store');
+    }
+
     public function data()
     {
         $nodes = Server::whereNotIn('id', DB::table('ip_exit_links')->select('node_id'))
@@ -22,7 +33,7 @@ class AdminPageController extends Controller
         $providers = DB::table('ip_providers')->orderBy('name')->get(['id', 'name', 'kind', 'user_id', 'enabled']);
         $providerTypes = ProcurementService::PROVIDER_TYPES;
         $requests = DB::table('ip_requests')->orderByDesc('created_at')->limit(50)
-            ->get(['id', 'trade_no', 'user_id', 'policy_id', 'provider_id', 'country', 'city', 'days', 'product', 'business', 'status', 'resource_id', 'created_at']);
+            ->get(['id', 'order_id', 'trade_no', 'user_id', 'policy_id', 'provider_id', 'country', 'city', 'days', 'product', 'business', 'status', 'resource_id', 'created_at']);
         $inventory = DB::table('ip_resources as resource')
             ->leftJoin('ip_exit_links as link', 'link.resource_id', '=', 'resource.id')
             ->leftJoin('v2_server as node', 'node.id', '=', 'link.node_id')
@@ -41,7 +52,7 @@ class AdminPageController extends Controller
                 'plan.name as plan_name', 'request.resource_id', 'request.policy_id', 'request.id as request_id']);
         $requestIds = $requests->pluck('id')->merge($jobs->pluck('request_id')->filter())->unique();
         $purchaseJobs = DB::table('ip_jobs')->whereIn('request_id', $requestIds)
-            ->orderByDesc('created_at')->get(['request_id', 'status', 'provider_id', 'operation', 'result'])->unique('request_id')->keyBy('request_id');
+            ->orderByDesc('created_at')->get(['id', 'request_id', 'status', 'provider_id', 'operation', 'result'])->unique('request_id')->keyBy('request_id');
         foreach ($purchaseJobs as $purchase) {
             $operation = json_decode($purchase->operation ?? '{}', true);
             $purchase->channel_metadata = $operation['channel_metadata'] ?? null;

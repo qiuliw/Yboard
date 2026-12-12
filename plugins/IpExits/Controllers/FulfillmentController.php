@@ -6,21 +6,34 @@ use App\Http\Controllers\Controller;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Plugin\IpExits\Services\FulfillmentService;
+use Plugin\IpExits\Services\OperationHistory;
 
 class FulfillmentController extends Controller
 {
     public function retry(string $jobId)
     {
-        $updated = DB::table('ip_fulfillment_jobs')->where('id', $jobId)
-            ->whereIn('status', ['failed', 'awaiting_resource', 'blocked'])
-            ->whereExists(fn ($query) => $query->from('ip_requests as request')
-                ->whereColumn('request.order_id', 'ip_fulfillment_jobs.order_id')->whereNotNull('request.policy_id'))
-            ->update(['status' => 'pending', 'last_error' => null, 'updated_at' => now()]);
-        if (!$updated) {
+        $job = DB::transaction(function () use ($jobId) {
+            $job = DB::table('ip_fulfillment_jobs')->where('id', $jobId)
+                ->whereIn('status', ['failed', 'awaiting_resource', 'blocked'])
+                ->whereExists(fn ($query) => $query->from('ip_requests as request')
+                    ->whereColumn('request.order_id', 'ip_fulfillment_jobs.order_id')->whereNotNull('request.policy_id'))
+                ->lockForUpdate()->first();
+            if (!$job) {
+                return null;
+            }
+
+            OperationHistory::preserveFulfillmentFailure($job);
+            DB::table('ip_fulfillment_jobs')->where('id', $jobId)
+                ->update(['status' => 'pending', 'last_error' => null, 'updated_at' => now()]);
+            OperationHistory::fulfillment((int) $job->order_id, 'retried');
+
+            return DB::table('ip_fulfillment_jobs')->where('id', $jobId)->first();
+        }, 3);
+        if (!$job) {
             return $this->fail([409, '任务当前不能重试']);
         }
 
-        return $this->success(DB::table('ip_fulfillment_jobs')->where('id', $jobId)->first());
+        return $this->success($job);
     }
 
     public function provision(string $jobId)
@@ -36,6 +49,7 @@ class FulfillmentController extends Controller
         try {
             app(FulfillmentService::class)->fulfill($jobId);
         } catch (\Throwable $e) {
+            OperationHistory::fulfillment((int) $job->order_id, 'failed', FulfillmentService::failureReason($e));
             Log::warning('Manual dedicated IP fulfillment did not complete', [
                 'job_id' => $jobId,
                 'error_type' => $e::class,

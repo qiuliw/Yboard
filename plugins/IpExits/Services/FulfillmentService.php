@@ -135,15 +135,21 @@ class FulfillmentService
             try {
                 $this->fulfill($jobId, automatic: true);
             } catch (\Throwable $e) {
-                $reason = $e::class === \RuntimeException::class
-                    ? $e->getMessage()
-                    : '开通未完成，请核对采购记录与入口配置';
-                DB::table('ip_fulfillment_jobs')->where('id', $jobId)->where('status', 'pending')
-                    ->update([
+                $reason = self::failureReason($e);
+                DB::transaction(function () use ($jobId, $reason) {
+                    $job = DB::table('ip_fulfillment_jobs')->where('id', $jobId)
+                        ->where('status', 'pending')->lockForUpdate()->first();
+                    if (!$job) {
+                        return;
+                    }
+                    $time = now()->toDateTimeString();
+                    DB::table('ip_fulfillment_jobs')->where('id', $jobId)->update([
                         'status' => 'failed', 'last_error' => $reason,
                         'ingress_host' => null, 'ingress_port' => null, 'ingress_server_port' => null,
-                        'ingress_machine_id' => null, 'updated_at' => now(),
+                        'ingress_machine_id' => null, 'updated_at' => $time,
                     ]);
+                    OperationHistory::fulfillment((int) $job->order_id, 'failed', $reason, $time);
+                }, 3);
                 Log::warning('Dedicated IP fulfillment did not complete', [
                     'job_id' => $jobId,
                     'error_type' => $e::class,
@@ -151,6 +157,13 @@ class FulfillmentService
                 ]);
             }
         }
+    }
+
+    public static function failureReason(\Throwable $error): string
+    {
+        return $error::class === \RuntimeException::class
+            ? $error->getMessage()
+            : '开通未完成，请核对采购记录与入口配置';
     }
 
     public function fulfill(string $jobId, bool $automatic = false): void
@@ -164,7 +177,7 @@ class FulfillmentService
             $request = DB::table('ip_requests')->where('order_id', $job->order_id)->first();
             $policy = $request?->policy_id ? FulfillmentPolicy::find($request->policy_id) : null;
             if (!$policy) {
-                $this->awaitResource($jobId, '订单未关联履约策略');
+                $this->awaitResource($job, '订单未关联履约策略');
                 return null;
             }
             if ($automatic && $policy->mode !== FulfillmentPolicy::AUTOMATIC) {
@@ -174,20 +187,20 @@ class FulfillmentService
             $template = Server::whereKey($policy->server_id)->lockForUpdate()->first();
             if (!in_array($request->status, ['paid', 'fulfilling'], true) || !$template
                 || DB::table('ip_exit_links')->where('node_id', $template->id)->exists()) {
-                $this->awaitResource($jobId, '请检查采购供应商、采购配置和履约策略');
+                $this->awaitResource($job, '请检查采购供应商、采购配置和履约策略');
                 return null;
             }
             if (!$request->resource_id) {
                 $purchase = ProcurementService::settingsFor($request, $policy);
                 if (!$automatic || !$purchase['provider_id'] || !$purchase['city'] || !$purchase['days']) {
-                    $this->awaitResource($jobId, '请先完成本单采购，或在履约策略中补齐采购配置');
+                    $this->awaitResource($job, '请先完成本单采购，或在履约策略中补齐采购配置');
                     return null;
                 }
             }
 
             $ports = $this->reservePorts($job, $template);
             if (!$ports) {
-                $this->awaitResource($jobId, '入口节点没有可用端口');
+                $this->awaitResource($job, '入口节点没有可用端口');
                 return null;
             }
 
@@ -336,6 +349,7 @@ class FulfillmentService
             'meta' => json_encode(['resource_id' => $resource->id, 'node_id' => $node->id], JSON_THROW_ON_ERROR),
             'updated_at' => now(),
         ]);
+        OperationHistory::fulfillment((int) $job->order_id, 'completed');
     }
 
     private function resourceFor(object $job, string $resourceId): object
@@ -502,11 +516,13 @@ class FulfillmentService
         return $end <= 65535 ? [$start, $end] : [0, 0];
     }
 
-    private function awaitResource(string $jobId, string $reason): void
+    private function awaitResource(object $job, string $reason): void
     {
-        DB::table('ip_fulfillment_jobs')->where('id', $jobId)->update([
-            'status' => 'awaiting_resource', 'last_error' => $reason, 'updated_at' => now(),
+        $time = now()->toDateTimeString();
+        DB::table('ip_fulfillment_jobs')->where('id', $job->id)->update([
+            'status' => 'awaiting_resource', 'last_error' => $reason, 'updated_at' => $time,
         ]);
+        OperationHistory::fulfillment((int) $job->order_id, 'awaiting_resource', $reason, $time);
     }
 
     private function expire(): void
