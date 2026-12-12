@@ -93,7 +93,7 @@ class WanzihkClient
 
         if (!$response->successful() || $code !== 1000) {
             $reason = match (true) {
-                $code === 2001 => '供应商额度不足',
+                $code === WanzihkRequestException::INSUFFICIENT_CREDIT => '供应商额度不足',
                 !$response->successful() => '供应商请求失败',
                 $code === null => '供应商响应缺少有效错误码',
                 default => '供应商拒绝请求',

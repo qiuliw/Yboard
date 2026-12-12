@@ -20,7 +20,7 @@
     expired: '已到期',
     pending: '待处理',
     running: '采购中',
-    unknown: '待核对',
+    unknown: '失败',
     succeeded: '已采购',
     awaiting_resource: '等待资源',
     blocked: '暂缓',
@@ -125,6 +125,7 @@
           description: [requestNumber(item), item.provider_name].filter(Boolean).join(' · '),
           purchaseDetails: true,
           failure: purchaseFailureText(item.purchase.failure),
+          resultUnconfirmed: item.purchase.status === 'unknown',
           creditSnapshots: item.purchase.channel_metadata?.credit_snapshots,
         };
       case 'inventory-purchase': {
@@ -239,6 +240,7 @@
     return h(ui.Dialog, {open: true, onOpenChange: opened => { if (!opened) onClose(); }},
       h(ui.DialogPanel, {title: dialog.title, description: dialog.description, showFooter: false},
         dialog.failure ? h('p', {className: 'text-sm text-destructive'}, dialog.failure) : null,
+        dialog.resultUnconfirmed ? h('p', {className: 'text-sm text-muted-foreground'}, '上游扣款和采购结果尚未确认。') : null,
         dialog.creditSnapshots ? h('h3', {className: 'text-sm font-medium'}, '渠道附加信息') : null,
         h('div', {className: 'grid gap-4 sm:grid-cols-2'},
           [['before', '采购前'], ['after', '采购后']].map(([phase, title]) => {
