@@ -43,14 +43,14 @@ class FulfillmentService
         }
 
         // Order creation holds this transaction open until the reservation is committed.
-        $template = Server::query()->lockForUpdate()->find($policy->server_id);
-        if (!$template || DB::table('ip_exit_links')->where('node_id', $template->id)->exists()) {
+        $ingress = $this->machineIngress($policy->machine_id);
+        if (!$ingress) {
             throw new ApiException('独享 IP 暂不可购买，请稍后再试', 409);
         }
 
         $job = $this->jobAttributes($order, 'awaiting_payment');
         DB::table('ip_fulfillment_jobs')->insert($job);
-        if (!$this->reservePorts($this->jobForUpdate($job['id']), $template)) {
+        if (!$this->reservePorts($this->jobForUpdate($job['id']), $ingress)) {
             throw new ApiException('该独享 IP 暂无可用入口，请稍后再试', 409);
         }
     }
@@ -172,9 +172,8 @@ class FulfillmentService
                 return null;
             }
 
-            $template = Server::whereKey($policy->server_id)->lockForUpdate()->first();
-            if (!in_array($request->status, ['paid', 'fulfilling'], true) || !$template
-                || DB::table('ip_exit_links')->where('node_id', $template->id)->exists()) {
+            $ingress = $this->machineIngress($policy->machine_id);
+            if (!in_array($request->status, ['paid', 'fulfilling'], true) || !$ingress) {
                 $this->awaitResource($jobId, '请检查采购供应商、采购配置和履约策略');
                 return null;
             }
@@ -186,59 +185,57 @@ class FulfillmentService
                 }
             }
 
-            $ports = $this->reservePorts($job, $template);
+            $ports = $this->reservePorts($job, $ingress);
             if (!$ports) {
-                $this->awaitResource($jobId, '入口节点没有可用端口');
+                $this->awaitResource($jobId, '接入服务器没有可用端口');
                 return null;
             }
 
-            return [$request, $template, $ports];
+            return [$request, $ingress, $ports];
         }, 3);
         if (!$prepared) {
             return;
         }
 
-        [$request, $template, $ports] = $prepared;
+        [$request, $ingress, $ports] = $prepared;
         if (!$request->resource_id) {
             app(ProcurementService::class)->begin($request->id);
             $request = DB::table('ip_requests')->where('id', $request->id)->first();
         }
 
-        DB::transaction(function () use ($jobId, $request, $template, $ports) {
+        DB::transaction(function () use ($jobId, $request, $ingress, $ports) {
             $job = $this->jobForUpdate($jobId);
             if ($job->status !== 'pending') {
                 return;
             }
 
-            $currentTemplate = Server::whereKey($template->id)->lockForUpdate()->firstOrFail();
             $currentPolicy = FulfillmentPolicy::find($request->policy_id);
-            $this->lockMachine($currentTemplate);
-            [$usedPublic, $usedListen] = $this->usedPorts($currentTemplate, $job->id);
-            if ($currentTemplate->host !== $template->host || $currentTemplate->machine_id !== $template->machine_id
-                || (string) $currentTemplate->port !== (string) $template->port
-                || (string) $currentTemplate->server_port !== (string) $template->server_port
-                || (int) $template->id !== $currentPolicy?->server_id
-                || (int) $job->ingress_port !== $ports[0] || (int) $job->ingress_server_port !== $ports[1]
-                || isset($usedPublic[$ports[0]]) || isset($usedListen[$ports[1]])) {
+            $currentIngress = $this->machineIngress($currentPolicy?->machine_id);
+            if (!$currentIngress || $currentIngress->getAttributes() !== $ingress->getAttributes()
+                || $job->ingress_host !== $currentIngress->host || (int) $job->ingress_machine_id !== $currentIngress->machine_id
+                || (int) $job->ingress_port !== $ports[0] || (int) $job->ingress_server_port !== $ports[1]) {
                 throw new \RuntimeException('履约策略或端口已变更，请核对后重新分配');
             }
-            $template = $currentTemplate;
+            [$usedPublic, $usedListen] = $this->usedPorts($currentIngress, $job->id);
+            if (isset($usedPublic[$ports[0]]) || isset($usedListen[$ports[1]])) {
+                throw new \RuntimeException('接入服务器的预留端口已被占用，请重新分配');
+            }
 
             $resource = $this->resourceFor($job, $request->resource_id);
-            $node = $this->exitNode($template, $resource, $ports, '独享 IP', 'yboard-exclusive');
+            $node = $this->exitNode($currentIngress, $resource, $ports, '独享 IP', 'yboard-exclusive');
             $this->activate($job, $resource, $node);
         }, 3);
     }
 
-    public function shareInventory(string $resourceId, int $templateId, int|array $groupIds): int
+    public function shareInventory(string $resourceId, int $machineId, int|array $groupIds): int
     {
-        return DB::transaction(function () use ($resourceId, $templateId, $groupIds) {
+        return DB::transaction(function () use ($resourceId, $machineId, $groupIds) {
             $resource = $this->availableInventory($resourceId);
             $groups = $this->sharedGroups((array) $groupIds);
-            $node = $this->newSharedNode($resource, $templateId);
+            $node = $this->newSharedNode($resource, $machineId);
             $node->forceFill(['show' => true, 'enabled' => true, 'group_ids' => $groups])->save();
             DB::table('ip_exit_links')->insert([
-                'resource_id' => $resourceId, 'node_id' => $node->id, 'revision' => 1, 'shared_template_id' => $templateId,
+                'resource_id' => $resourceId, 'node_id' => $node->id, 'revision' => 1,
                 'enabled' => true, 'expires_at' => $resource->expires_at, 'created_at' => now(), 'updated_at' => now(),
             ]);
             DB::table('ip_resources')->where('id', $resourceId)->update(['status' => 'shared', 'updated_at' => now()]);
@@ -247,17 +244,17 @@ class FulfillmentService
         }, 3);
     }
 
-    public function assignInventoryToUser(string $resourceId, int $userId, int $templateId): int
+    public function assignInventoryToUser(string $resourceId, int $userId, int $machineId): int
     {
-        return DB::transaction(function () use ($resourceId, $userId, $templateId) {
+        return DB::transaction(function () use ($resourceId, $userId, $machineId) {
             $resource = $this->availableInventory($resourceId);
             $user = User::whereKey($userId)->lockForUpdate()->firstOrFail();
             if (!$user->isAvailable()) {
                 throw new \RuntimeException('该账号当前没有可用套餐');
             }
 
-            [$template, $ports] = $this->inventoryIngress($templateId);
-            $node = $this->exitNode($template, $resource, $ports, '独享 IP', 'yboard-exclusive');
+            [$ingress, $ports] = $this->inventoryIngress($machineId);
+            $node = $this->exitNode($ingress, $resource, $ports, '独享 IP', 'yboard-exclusive');
             $this->bindExclusive($resource, $node, $user, $user->plan_id);
 
             return $node->id;
@@ -276,9 +273,9 @@ class FulfillmentService
         return $resource;
     }
 
-    public function updateSharedInventory(string $resourceId, int $nodeId, int $revision, ?int $templateId, array $groupIds): int
+    public function updateSharedInventory(string $resourceId, int $nodeId, int $revision, ?int $machineId, array $groupIds): int
     {
-        return DB::transaction(function () use ($resourceId, $nodeId, $revision, $templateId, $groupIds) {
+        return DB::transaction(function () use ($resourceId, $nodeId, $revision, $machineId, $groupIds) {
             [$resource, $link] = $this->sharedInventoryState($resourceId, $nodeId, $revision);
             if (!$resource->expires_at || Carbon::parse($resource->expires_at)->isPast()) {
                 throw new \RuntimeException('出口已到期');
@@ -288,13 +285,13 @@ class FulfillmentService
             if ($node && !in_array('yboard-shared', $node->tags ?? [], true)) {
                 throw new \RuntimeException('节点归属已变更，请核对库存');
             }
-            if (!$node && $templateId === null) {
-                throw new \RuntimeException('当前节点已删除，请选择新的入口节点');
+            if (!$node && $machineId === null) {
+                throw new \RuntimeException('当前节点已删除，请选择接入服务器');
             }
 
             $changes = ['revision' => $link->revision + 1, 'updated_at' => now()];
-            if ($templateId !== null && (!$node || (int) $link->shared_template_id !== $templateId)) {
-                $replacement = $this->newSharedNode($resource, $templateId);
+            if ($machineId !== null && (!$node || (int) $node->machine_id !== $machineId)) {
+                $replacement = $this->newSharedNode($resource, $machineId);
                 if ($node) {
                     $attributes = $replacement->only(array_keys($replacement->getAttributes()));
                     unset($attributes['name']);
@@ -302,7 +299,6 @@ class FulfillmentService
                 } else {
                     $node = $replacement->forceFill(['show' => true, 'enabled' => true]);
                 }
-                $changes['shared_template_id'] = $templateId;
             }
 
             $node->forceFill(['group_ids' => $groups])->save();
@@ -358,35 +354,30 @@ class FulfillmentService
         return $ids;
     }
 
-    private function inventoryIngress(int $templateId): array
+    private function inventoryIngress(int $machineId): array
     {
-        $template = Server::whereKey($templateId)->lockForUpdate()->first();
-        if (!$template || $template->enabled || !$template->machine_id
-            || DB::table('ip_exit_links')->where('node_id', $templateId)->exists()) {
-            throw new \RuntimeException('请选择已绑定服务器的停用入口节点');
+        $ingress = $this->machineIngress($machineId);
+        if (!$ingress || !($pool = $this->portPool($ingress))) {
+            throw new \RuntimeException('请为启用的接入服务器配置端口池');
         }
-        $pool = $this->portPool($template);
-        if (!$this->lockMachine($template)?->is_active || !$pool) {
-            throw new \RuntimeException('请检查入口节点的服务器状态和端口范围');
-        }
-        $this->releaseFailedPorts($template);
-        $ports = $this->freePorts($pool, ...$this->usedPorts($template));
+        $this->releaseFailedPorts($ingress);
+        $ports = $this->freePorts($pool, ...$this->usedPorts($ingress));
         if (!$ports) {
-            throw new \RuntimeException('入口节点没有可用端口');
+            throw new \RuntimeException('接入服务器没有可用端口');
         }
 
-        return [$template, $ports];
+        return [$ingress, $ports];
     }
 
-    private function newSharedNode(object $resource, int $templateId): Server
+    private function newSharedNode(object $resource, int $machineId): Server
     {
-        [$template, $ports] = $this->inventoryIngress($templateId);
+        [$ingress, $ports] = $this->inventoryIngress($machineId);
         $country = PlanFulfillmentSettings::COUNTRY_NAMES[$resource->country] ?? $resource->country;
 
-        return $this->exitNode($template, $resource, $ports, $country ? "$country · 共享 IP" : '共享 IP', 'yboard-shared');
+        return $this->exitNode($ingress, $resource, $ports, $country ? "$country · 共享 IP" : '共享 IP', 'yboard-shared');
     }
 
-    private function exitNode(Server $template, object $resource, array $ports, string $label, string $tag): Server
+    private function exitNode(Server $ingress, object $resource, array $ports, string $label, string $tag): Server
     {
         $endpoint = json_decode(Crypt::decryptString(json_decode($resource->meta, true, flags: JSON_THROW_ON_ERROR)['endpoint']),
             true, flags: JSON_THROW_ON_ERROR);
@@ -395,26 +386,26 @@ class FulfillmentService
             $server['users'] = [['user' => $endpoint['username'], 'pass' => $endpoint['password']]];
         }
 
-        $outbounds = array_values(array_filter($template->custom_outbounds ?? [],
+        $outbounds = array_values(array_filter($ingress->custom_outbounds ?? [],
             fn (array $outbound) => ($outbound['tag'] ?? null) !== 'yboard-egress'));
         $outbounds[] = [
             'tag' => 'yboard-egress',
             'protocol' => 'socks',
             'settings' => ['servers' => [$server]],
         ];
-        $routes = array_values(array_filter($template->custom_routes ?? [], fn (array $route) =>
+        $routes = array_values(array_filter($ingress->custom_routes ?? [], fn (array $route) =>
             array_diff(array_keys($route), ['type', 'network', 'outboundTag', 'balancerTag']) !== []
         ));
         $routes[] = ['type' => 'field', 'network' => 'tcp,udp', 'outboundTag' => 'yboard-egress'];
 
-        return (new Server())->forceFill($template->only([
+        return (new Server())->forceFill($ingress->only([
             'type', 'host', 'protocol_settings', 'cert_config', 'machine_id', 'rate', 'rate_time_enable',
             'rate_time_ranges', 'route_ids',
         ]) + [
             'name' => $label . ' · ' . $resource->public_ip,
             'port' => (string) $ports[0],
             'server_port' => $ports[1],
-            'tags' => [...array_values(array_diff($template->tags ?? [], ['yboard-exclusive', 'yboard-shared'])), $tag],
+            'tags' => [...array_values(array_diff($ingress->tags ?? [], ['yboard-exclusive', 'yboard-shared'])), $tag],
             'custom_outbounds' => $outbounds,
             'custom_routes' => $routes,
         ]);
@@ -503,27 +494,30 @@ class FulfillmentService
         return $job;
     }
 
-    private function lockMachine(Server $template): ?ServerMachine
+    private function machineIngress(?int $machineId): ?Server
     {
-        return $template->machine_id === null
-            ? null
-            : ServerMachine::whereKey($template->machine_id)->lockForUpdate()->firstOrFail();
+        $machine = $machineId ? ServerMachine::whereKey($machineId)->lockForUpdate()->first() : null;
+        if (!$machine?->is_active || !$machine->ip_ingress) {
+            return null;
+        }
+
+        return (new Server())->forceFill(['type' => $machine->ip_ingress['type'], 'machine_id' => $machine->id]
+            + $machine->ip_ingress + ['rate' => 1, 'rate_time_enable' => false]);
     }
 
-    private function reservePorts(object $job, Server $template): ?array
+    private function reservePorts(object $job, Server $ingress): ?array
     {
-        $pool = $this->portPool($template);
+        $pool = $this->portPool($ingress);
         if (!$pool) {
             return null;
         }
 
         [$start, $end, $listen] = $pool;
-        $this->lockMachine($template);
-        $this->releaseFailedPorts($template);
-        [$usedPublic, $usedListen] = $this->usedPorts($template, $job->id);
+        $this->releaseFailedPorts($ingress);
+        [$usedPublic, $usedListen] = $this->usedPorts($ingress, $job->id);
         $previous = (int) $job->ingress_port;
-        if ($job->ingress_host === $template->host
-            && ($job->ingress_machine_id === null ? null : (int) $job->ingress_machine_id) === $template->machine_id
+        if ($job->ingress_host === $ingress->host
+            && ($job->ingress_machine_id === null ? null : (int) $job->ingress_machine_id) === $ingress->machine_id
             && $previous >= $start && $previous <= $end
             && (int) $job->ingress_server_port === $listen + $previous - $start
             && !isset($usedPublic[$previous]) && !isset($usedListen[$job->ingress_server_port])) {
@@ -533,7 +527,7 @@ class FulfillmentService
         $ports = $this->freePorts($pool, $usedPublic, $usedListen);
         if ($ports) {
             DB::table('ip_fulfillment_jobs')->where('id', $job->id)->update([
-                'ingress_host' => $template->host, 'ingress_machine_id' => $template->machine_id,
+                'ingress_host' => $ingress->host, 'ingress_machine_id' => $ingress->machine_id,
                 'ingress_port' => $ports[0], 'ingress_server_port' => $ports[1], 'updated_at' => now(),
             ]);
         }
@@ -541,11 +535,11 @@ class FulfillmentService
         return $ports;
     }
 
-    private function releaseFailedPorts(Server $template): void
+    private function releaseFailedPorts(Server $ingress): void
     {
         DB::table('ip_fulfillment_jobs')->where('status', 'failed')->whereNotNull('ingress_port')
-            ->where(fn ($query) => $query->where('ingress_host', $template->host)
-                ->when($template->machine_id !== null, fn ($query) => $query->orWhere('ingress_machine_id', $template->machine_id)))
+            ->where(fn ($query) => $query->where('ingress_host', $ingress->host)
+                ->when($ingress->machine_id !== null, fn ($query) => $query->orWhere('ingress_machine_id', $ingress->machine_id)))
             ->whereNotIn('order_id', DB::table('ip_subscription_grants')->where('status', 'active')->whereNotNull('order_id')->select('order_id'))
             ->update([
                 'ingress_host' => null, 'ingress_port' => null, 'ingress_server_port' => null,
@@ -553,10 +547,10 @@ class FulfillmentService
             ]);
     }
 
-    private function portPool(Server $template): ?array
+    private function portPool(Server $ingress): ?array
     {
-        [$start, $end] = $this->portRange($template->port);
-        $listen = (int) $template->server_port;
+        [$start, $end] = $this->portRange($ingress->port);
+        $listen = (int) $ingress->server_port;
         if ($start < 1 || $start > $end || $end > 65535 || $listen < 1 || $listen + $end - $start > 65535) {
             return null;
         }
@@ -577,42 +571,46 @@ class FulfillmentService
         return null;
     }
 
-    private function usedPorts(Server $template, ?string $jobId = null): array
+    private function usedPorts(Server $ingress, ?string $jobId = null): array
     {
         $public = [];
         $listen = [];
         $jobs = DB::table('ip_fulfillment_jobs')->whereNotNull('ingress_port')
             ->when($jobId !== null, fn ($query) => $query->where('id', '<>', $jobId))
-            ->where(function ($query) use ($template) {
-                $query->where('ingress_host', $template->host);
-                if ($template->machine_id !== null) {
-                    $query->orWhere('ingress_machine_id', $template->machine_id);
+            ->where(function ($query) use ($ingress) {
+                $query->where('ingress_host', $ingress->host);
+                if ($ingress->machine_id !== null) {
+                    $query->orWhere('ingress_machine_id', $ingress->machine_id);
                 }
-            })->get(['ingress_host', 'ingress_port', 'ingress_server_port']);
+            })->get(['ingress_host', 'ingress_machine_id', 'ingress_port', 'ingress_server_port']);
         foreach ($jobs as $job) {
-            if ($job->ingress_host === $template->host || $job->ingress_host === null) {
+            if ($job->ingress_host === $ingress->host || $job->ingress_host === null) {
                 $public[$job->ingress_port] = true;
             }
-            $listen[$job->ingress_server_port ?? $job->ingress_port] = true;
+            if ($job->ingress_machine_id === null || (int) $job->ingress_machine_id === $ingress->machine_id) {
+                $listen[$job->ingress_server_port ?? $job->ingress_port] = true;
+            }
         }
 
-        $nodes = Server::query()->where(function ($query) use ($template) {
-            $query->where('host', $template->host);
-            if ($template->machine_id !== null) {
-                $query->orWhere('machine_id', $template->machine_id);
+        $nodes = Server::query()->where(function ($query) use ($ingress) {
+            $query->where('host', $ingress->host);
+            if ($ingress->machine_id !== null) {
+                $query->orWhere('machine_id', $ingress->machine_id);
             }
-        })->get(['id', 'enabled', 'host', 'port', 'server_port']);
+        })->get(['id', 'enabled', 'host', 'port', 'server_port', 'machine_id', 'tags']);
         foreach ($nodes as $node) {
-            if ($node->is($template) && !$node->enabled) {
+            if (!$node->enabled && in_array('yboard-retired-ingress-template', $node->tags ?? [], true)) {
                 continue;
             }
             [$start, $end] = $this->portRange($node->port);
             $server = (int) $node->server_port;
             for ($offset = 0; $start > 0 && $offset <= $end - $start; $offset++) {
-                if ($node->host === $template->host) {
+                if ($node->host === $ingress->host) {
                     $public[$start + $offset] = true;
                 }
-                $listen[$server + $offset] = true;
+                if ($node->machine_id === null || $node->machine_id === $ingress->machine_id) {
+                    $listen[$server + $offset] = true;
+                }
             }
         }
 

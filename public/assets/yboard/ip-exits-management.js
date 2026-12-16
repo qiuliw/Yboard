@@ -2,6 +2,7 @@
   const {request} = window.yboardIp;
   const sections = {
     policies: '履约策略',
+    machines: '接入服务器',
     providers: '供应商',
     requests: '采购申请',
     inventory: '库存',
@@ -47,8 +48,9 @@
   const matchingInventory = (data, item) => data.inventory.filter(ip =>
     ip.status === 'available' && ip.provider_id === item.purchase?.provider_id
   );
-  const sharedEntryNodes = data => data.nodes.filter(node => node.machine?.is_active && !node.enabled);
-  const entryLabel = item => [item.entry_name ?? item.machine_name, item.node_port]
+  const configuredMachines = data => data.machines.filter(machine => machine.ingress);
+  const activeIngress = data => configuredMachines(data).filter(machine => machine.is_active);
+  const entryLabel = item => [item.machine_name, item.node_port]
     .filter(Boolean).join(' · ');
   const endpoint = (prefix, id, suffix = '') => `${prefix}/${encodeURIComponent(id)}${suffix}`;
 
@@ -56,14 +58,14 @@
     const options = rows => rows.map(({id, name}) => [String(id), name]);
     switch (type) {
       case 'policy': {
-        const nodes = options(data.nodes);
+        const machines = options(configuredMachines(data));
         const providers = options(providerOptions(data));
         return {
           title: item ? '编辑策略' : '新增策略', path: '/policies', success: '策略已保存', columns: 2,
           fields: [
             {name: 'name', label: '策略名称', required: true, maxLength: 128, fullWidth: true},
-            {name: 'server_id', label: '绑定入口节点', options: nodes, required: true, placeholder: '选择入口节点',
-              hint: nodes.length === 0 ? '请先在「节点管理」配置入口节点。' : undefined},
+            {name: 'machine_id', label: '接入服务器', options: machines, required: true, placeholder: '选择接入服务器',
+              hint: machines.length === 0 ? '请先在「接入服务器」配置端口池。' : undefined},
             {name: 'mode', label: '开通方式', options: Object.entries(modes), required: true},
             {name: 'procurement', label: '采购设置', type: 'heading'},
             {name: 'provider_id', label: '采购供应商', options: providers, required: true, placeholder: '选择供应商',
@@ -75,13 +77,30 @@
             {name: 'business', label: '业务场景', required: true, maxLength: 128},
           ],
           values: {
-            name: item?.name ?? '', server_id: nodes.some(([id]) => id === String(item?.server_id)) ? String(item.server_id) : '',
+            name: item?.name ?? '', machine_id: machines.some(([id]) => id === String(item?.machine_id)) ? String(item.machine_id) : '',
             mode: item?.mode ?? 'manual',
             provider_id: providers.some(([id]) => id === item?.provider_id) ? item.provider_id : '',
             country: item?.country ?? '', city: item?.city ?? '', days: item?.days ?? 30,
             product: item?.product ?? 'native', business: item?.business ?? 'other',
           },
-          payload: values => ({...values, id: item?.id ?? null, server_id: Number(values.server_id), days: Number(values.days)}),
+          payload: values => ({...values, id: item?.id ?? null, machine_id: Number(values.machine_id), days: Number(values.days)}),
+        };
+      }
+      case 'machine-ingress': {
+        const [start, end = start] = (item.ingress?.port ?? '').split('-');
+        return {
+          title: '配置服务器端口池', description: item.name,
+          path: endpoint('/machines', item.id, '/ingress'), success: '服务器端口池已保存', columns: 2,
+          fields: [
+            {name: 'host', label: '对外连接地址', required: true, maxLength: 253, fullWidth: true},
+            {name: 'port_start', label: '起始端口', type: 'number', min: 1, max: 65535, required: true},
+            {name: 'port_end', label: '结束端口', type: 'number', min: 1, max: 65535, required: true},
+            {name: 'listen_start', label: '后端监听起点', type: 'number', min: 1, max: 65535,
+              placeholder: '默认与起始端口相同', fullWidth: true},
+          ],
+          values: {host: item.ingress?.host ?? '', port_start: start, port_end: end, listen_start: item.ingress?.server_port ?? ''},
+          payload: values => ({host: values.host.trim(), port_start: Number(values.port_start), port_end: Number(values.port_end),
+            listen_start: values.listen_start === '' ? null : Number(values.listen_start)}),
         };
       }
       case 'delete-policy':
@@ -154,7 +173,7 @@
       case 'share-inventory':
       case 'edit-shared-inventory': {
         const editing = type === 'edit-shared-inventory';
-        const entries = options(sharedEntryNodes(data));
+        const entries = options(activeIngress(data));
         const groups = options(data.sharedGroups);
         const selectedGroups = editing ? (item.group_ids ?? []).map(String) : [];
         return {
@@ -162,18 +181,18 @@
           path: endpoint('/inventory', item.id, '/share'), method: editing ? 'PUT' : 'POST',
           submitLabel: editing ? '保存' : '加入共享池', success: editing ? '共享节点已更新' : '出口已加入共享池',
           fields: [
-            {name: 'template_id', label: '绑定入口节点', required: true,
+            {name: 'machine_id', label: '接入服务器', required: true,
               options: editing && item.node_name ? [['current', `保留当前入口 · ${entryLabel(item)}`], ...entries] : entries,
-              placeholder: '选择入口节点', hint: editing ? '换入口后，用户刷新订阅即可获取新地址。' : undefined},
+              placeholder: '选择接入服务器', hint: editing ? '换服务器后，用户刷新订阅即可获取新地址。' : undefined},
             {name: 'group_ids', label: '共享权限组', type: 'checkboxes', required: true, options: groups},
           ],
           values: {
-            template_id: editing && item.node_name ? 'current' : '',
+            machine_id: editing && item.node_name ? 'current' : '',
             group_ids: groups.filter(([id]) => selectedGroups.includes(id)).map(([id]) => id),
           },
           payload: values => ({
             ...(editing ? {node_id: Number(item.node_id), revision: Number(item.revision)} : {}),
-            template_id: values.template_id === 'current' ? null : Number(values.template_id),
+            machine_id: values.machine_id === 'current' ? null : Number(values.machine_id),
             group_ids: values.group_ids.map(Number),
           }),
         };
@@ -184,10 +203,10 @@
           path: endpoint('/inventory', item.id, '/assign-user'), method: 'POST', submitLabel: '确认分配', success: '独享 IP 已分配',
           fields: [
             {name: 'email', label: '用户邮箱', type: 'email', required: true, maxLength: 254, autoComplete: 'off'},
-            {name: 'template_id', label: '绑定入口节点', required: true, options: options(sharedEntryNodes(data)), placeholder: '选择入口节点'},
+            {name: 'machine_id', label: '接入服务器', required: true, options: options(activeIngress(data)), placeholder: '选择接入服务器'},
           ],
-          values: {email: '', template_id: ''},
-          payload: values => ({email: values.email.trim(), template_id: Number(values.template_id)}),
+          values: {email: '', machine_id: ''},
+          payload: values => ({email: values.email.trim(), machine_id: Number(values.machine_id)}),
         };
       case 'inventory-allocation-details':
         return {
@@ -347,7 +366,7 @@
           add: '新增策略', editor: 'policy',
           columns: [
             cell('策略名称', item => item.name),
-            cell('入口节点', item => item.server?.name ?? '待配置'),
+            cell('接入服务器', item => item.machine?.name ?? '待配置'),
             cell('开通方式', item => modes[item.mode] ?? item.mode),
             cell('采购供应商', item => providers.get(item.provider_id) ?? '待配置'),
             cell('采购地区', region),
@@ -410,7 +429,7 @@
         };
       case 'inventory': {
         const groupNames = new Map(data.sharedGroups.map(group => [String(group.id), group.name]));
-        const hasEntry = sharedEntryNodes(data).length > 0;
+        const hasEntry = activeIngress(data).length > 0;
         return {
           add: '采购到库存', editor: 'inventory-purchase',
           columns: [
@@ -429,7 +448,7 @@
                 {label: '加入共享池', onSelect: () => open('share-inventory', item), opensDialog: true,
                   disabled: !hasEntry || !data.sharedGroups.length},
                 {label: '分配给用户', onSelect: () => open('assign-inventory-user', item), opensDialog: true,
-                  disabled: !hasEntry, reason: !hasEntry ? '请先配置已绑定服务器的停用入口节点。' : undefined},
+                  disabled: !hasEntry, reason: !hasEntry ? '请先为接入服务器配置端口池。' : undefined},
               ]);
               if (item.owner_id) return more('查看分配', () => open('inventory-allocation-details', item), {opensDialog: true});
               if (!item.node_id || !item.can_manage_share) return null;
@@ -441,6 +460,17 @@
           ],
         };
       }
+      case 'machines':
+        return {
+          columns: [
+            cell('服务器', item => item.name),
+            cell('对外连接地址', item => item.ingress?.host),
+            cell('端口池', item => item.ingress?.port),
+            cell('后端监听起点', item => item.ingress?.server_port),
+            cell('状态', item => badge(item.is_active ? (item.ingress ? '已配置' : '待配置') : '已停用')),
+            actions(item => edit(() => open('machine-ingress', item))),
+          ],
+        };
       case 'jobs':
         return {
           columns: [

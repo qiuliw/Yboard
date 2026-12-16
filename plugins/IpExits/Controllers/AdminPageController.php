@@ -3,7 +3,6 @@
 namespace Plugin\IpExits\Controllers;
 
 use App\Http\Controllers\Controller;
-use App\Models\Server;
 use App\Models\ServerMachine;
 use Illuminate\Support\Facades\DB;
 use Plugin\IpExits\Models\FulfillmentPolicy;
@@ -15,12 +14,14 @@ class AdminPageController extends Controller
 {
     public function data()
     {
-        $nodes = Server::whereNotIn('id', DB::table('ip_exit_links')->select('node_id'))
-            ->with('machine:id,name,is_active')
-            ->orderBy('sort')->orderBy('name')->get(['id', 'name', 'enabled', 'machine_id']);
+        $machines = ServerMachine::orderBy('name')->get(['id', 'name', 'is_active', 'ip_ingress'])
+            ->map(fn (ServerMachine $machine) => $machine->only(['id', 'name', 'is_active']) + [
+                'ingress' => $machine->ip_ingress ? array_intersect_key($machine->ip_ingress,
+                    array_flip(['host', 'port', 'server_port'])) : null,
+            ]);
         $sharedGroups = app(FulfillmentService::class)->sharedGroupQuery()->orderBy('name')->get(['id', 'name']);
-        $policies = FulfillmentPolicy::select(['id', 'name', 'server_id', 'mode', 'provider_id', 'country', 'city', 'days', 'product', 'business'])
-            ->with('server:id,name')->withCount('planOptions')->orderBy('name')->get();
+        $policies = FulfillmentPolicy::select(['id', 'name', 'machine_id', 'mode', 'provider_id', 'country', 'city', 'days', 'product', 'business'])
+            ->with('machine:id,name')->withCount('planOptions')->orderBy('name')->get();
         $providers = DB::table('ip_providers')->orderBy('name')->get(['id', 'name', 'kind', 'user_id', 'enabled']);
         $providerTypes = ProcurementService::PROVIDER_TYPES;
         $requests = DB::table('ip_requests')->orderByDesc('created_at')->limit(50)
@@ -28,7 +29,6 @@ class AdminPageController extends Controller
         $inventory = DB::table('ip_resources as resource')
             ->leftJoin('ip_exit_links as link', 'link.resource_id', '=', 'resource.id')
             ->leftJoin('v2_server as node', 'node.id', '=', 'link.node_id')
-            ->leftJoin('v2_server as entry', 'entry.id', '=', 'link.shared_template_id')
             ->leftJoin((new ServerMachine())->getTable() . ' as machine', 'machine.id', '=', 'node.machine_id')
             ->leftJoin('ip_requests as request', 'request.id', '=', 'resource.purchase_request_id')
             ->leftJoin('v2_user as owner', 'owner.id', '=', DB::raw('COALESCE(resource.user_id, request.user_id)'))
@@ -39,8 +39,8 @@ class AdminPageController extends Controller
             ->orderByDesc('resource.updated_at')->limit(100)
             ->get(['resource.id', 'resource.provider_id', 'resource.public_ip', 'resource.external_id',
                 'resource.country', 'resource.city', 'resource.status', 'resource.expires_at', 'node.name as node_name',
-                'node.port as node_port', 'node.group_ids as node_groups', 'node.tags as node_tags', 'entry.name as entry_name',
-                'machine.name as machine_name', 'link.node_id', 'link.revision', 'link.shared_template_id', 'link.expires_at as access_expires_at',
+                'node.port as node_port', 'node.group_ids as node_groups', 'node.tags as node_tags',
+                'machine.name as machine_name', 'link.node_id', 'link.revision', 'link.expires_at as access_expires_at',
                 'owner.email as owner_email', 'request.trade_no', DB::raw('COALESCE(resource.user_id, request.user_id) as owner_id')])
             ->map(function ($resource) {
                 $resource->group_ids = json_decode($resource->node_groups ?? '[]', true);
@@ -110,7 +110,7 @@ class AdminPageController extends Controller
         $requests = $requests->concat($inventoryPurchases)->sortByDesc('created_at')->take(50)->values();
 
         return $this->success(compact(
-            'nodes', 'sharedGroups', 'policies', 'providers', 'providerTypes', 'requests', 'inventory', 'jobs'
+            'machines', 'sharedGroups', 'policies', 'providers', 'providerTypes', 'requests', 'inventory', 'jobs'
         ))->header('Cache-Control', 'private, no-store');
     }
 
