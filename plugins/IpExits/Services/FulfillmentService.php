@@ -50,7 +50,7 @@ class FulfillmentService
 
         $job = $this->jobAttributes($order, 'awaiting_payment');
         DB::table('ip_fulfillment_jobs')->insert($job);
-        if (!$this->reservePorts($this->jobForUpdate($job['id']), $ingress)) {
+        if (!$this->reservePort($this->jobForUpdate($job['id']), $ingress)) {
             throw new ApiException('该独享 IP 暂无可用入口，请稍后再试', 409);
         }
     }
@@ -185,25 +185,25 @@ class FulfillmentService
                 }
             }
 
-            $ports = $this->reservePorts($job, $ingress);
-            if (!$ports) {
+            $port = $this->reservePort($job, $ingress);
+            if (!$port) {
                 $this->awaitResource($jobId, '接入服务器没有可用端口');
                 return null;
             }
 
-            return [$request, $ingress, $ports];
+            return [$request, $ingress, $port];
         }, 3);
         if (!$prepared) {
             return;
         }
 
-        [$request, $ingress, $ports] = $prepared;
+        [$request, $ingress, $port] = $prepared;
         if (!$request->resource_id) {
             app(ProcurementService::class)->begin($request->id);
             $request = DB::table('ip_requests')->where('id', $request->id)->first();
         }
 
-        DB::transaction(function () use ($jobId, $request, $ingress, $ports) {
+        DB::transaction(function () use ($jobId, $request, $ingress, $port) {
             $job = $this->jobForUpdate($jobId);
             if ($job->status !== 'pending') {
                 return;
@@ -213,16 +213,16 @@ class FulfillmentService
             $currentIngress = $this->machineIngress($currentPolicy?->machine_id);
             if (!$currentIngress || $currentIngress->getAttributes() !== $ingress->getAttributes()
                 || $job->ingress_host !== $currentIngress->host || (int) $job->ingress_machine_id !== $currentIngress->machine_id
-                || (int) $job->ingress_port !== $ports[0] || (int) $job->ingress_server_port !== $ports[1]) {
+                || (int) $job->ingress_port !== $port || (int) $job->ingress_server_port !== $port) {
                 throw new \RuntimeException('履约策略或端口已变更，请核对后重新分配');
             }
             [$usedPublic, $usedListen] = $this->usedPorts($currentIngress, $job->id);
-            if (isset($usedPublic[$ports[0]]) || isset($usedListen[$ports[1]])) {
+            if (isset($usedPublic[$port]) || isset($usedListen[$port])) {
                 throw new \RuntimeException('接入服务器的预留端口已被占用，请重新分配');
             }
 
             $resource = $this->resourceFor($job, $request->resource_id);
-            $node = $this->exitNode($currentIngress, $resource, $ports, '独享 IP', 'yboard-exclusive');
+            $node = $this->exitNode($currentIngress, $resource, $port, '独享 IP', 'yboard-exclusive');
             $this->activate($job, $resource, $node);
         }, 3);
     }
@@ -253,8 +253,8 @@ class FulfillmentService
                 throw new \RuntimeException('该账号当前没有可用套餐');
             }
 
-            [$ingress, $ports] = $this->inventoryIngress($machineId);
-            $node = $this->exitNode($ingress, $resource, $ports, '独享 IP', 'yboard-exclusive');
+            [$ingress, $port] = $this->inventoryIngress($machineId);
+            $node = $this->exitNode($ingress, $resource, $port, '独享 IP', 'yboard-exclusive');
             $this->bindExclusive($resource, $node, $user, $user->plan_id);
 
             return $node->id;
@@ -361,23 +361,23 @@ class FulfillmentService
             throw new \RuntimeException('请为启用的接入服务器配置端口池');
         }
         $this->releaseFailedPorts($ingress);
-        $ports = $this->freePorts($pool, ...$this->usedPorts($ingress));
-        if (!$ports) {
+        $port = $this->freePort($pool, ...$this->usedPorts($ingress));
+        if (!$port) {
             throw new \RuntimeException('接入服务器没有可用端口');
         }
 
-        return [$ingress, $ports];
+        return [$ingress, $port];
     }
 
     private function newSharedNode(object $resource, int $machineId): Server
     {
-        [$ingress, $ports] = $this->inventoryIngress($machineId);
+        [$ingress, $port] = $this->inventoryIngress($machineId);
         $country = PlanFulfillmentSettings::COUNTRY_NAMES[$resource->country] ?? $resource->country;
 
-        return $this->exitNode($ingress, $resource, $ports, $country ? "$country · 共享 IP" : '共享 IP', 'yboard-shared');
+        return $this->exitNode($ingress, $resource, $port, $country ? "$country · 共享 IP" : '共享 IP', 'yboard-shared');
     }
 
-    private function exitNode(Server $ingress, object $resource, array $ports, string $label, string $tag): Server
+    private function exitNode(Server $ingress, object $resource, int $port, string $label, string $tag): Server
     {
         $endpoint = json_decode(Crypt::decryptString(json_decode($resource->meta, true, flags: JSON_THROW_ON_ERROR)['endpoint']),
             true, flags: JSON_THROW_ON_ERROR);
@@ -403,8 +403,8 @@ class FulfillmentService
             'rate_time_ranges', 'route_ids',
         ]) + [
             'name' => $label . ' · ' . $resource->public_ip,
-            'port' => (string) $ports[0],
-            'server_port' => $ports[1],
+            'port' => (string) $port,
+            'server_port' => $port,
             'tags' => [...array_values(array_diff($ingress->tags ?? [], ['yboard-exclusive', 'yboard-shared'])), $tag],
             'custom_outbounds' => $outbounds,
             'custom_routes' => $routes,
@@ -501,38 +501,41 @@ class FulfillmentService
             return null;
         }
 
-        return (new Server())->forceFill(['type' => $machine->ip_ingress['type'], 'machine_id' => $machine->id]
-            + $machine->ip_ingress + ['rate' => 1, 'rate_time_enable' => false]);
+        $profile = $machine->ip_ingress;
+        unset($profile['server_port']);
+
+        return (new Server())->forceFill(['type' => $profile['type'], 'machine_id' => $machine->id]
+            + $profile + ['rate' => 1, 'rate_time_enable' => false]);
     }
 
-    private function reservePorts(object $job, Server $ingress): ?array
+    private function reservePort(object $job, Server $ingress): ?int
     {
         $pool = $this->portPool($ingress);
         if (!$pool) {
             return null;
         }
 
-        [$start, $end, $listen] = $pool;
+        [$start, $end] = $pool;
         $this->releaseFailedPorts($ingress);
         [$usedPublic, $usedListen] = $this->usedPorts($ingress, $job->id);
         $previous = (int) $job->ingress_port;
         if ($job->ingress_host === $ingress->host
             && ($job->ingress_machine_id === null ? null : (int) $job->ingress_machine_id) === $ingress->machine_id
             && $previous >= $start && $previous <= $end
-            && (int) $job->ingress_server_port === $listen + $previous - $start
-            && !isset($usedPublic[$previous]) && !isset($usedListen[$job->ingress_server_port])) {
-            return [$previous, (int) $job->ingress_server_port];
+            && (int) $job->ingress_server_port === $previous
+            && !isset($usedPublic[$previous]) && !isset($usedListen[$previous])) {
+            return $previous;
         }
 
-        $ports = $this->freePorts($pool, $usedPublic, $usedListen);
-        if ($ports) {
+        $port = $this->freePort($pool, $usedPublic, $usedListen);
+        if ($port) {
             DB::table('ip_fulfillment_jobs')->where('id', $job->id)->update([
                 'ingress_host' => $ingress->host, 'ingress_machine_id' => $ingress->machine_id,
-                'ingress_port' => $ports[0], 'ingress_server_port' => $ports[1], 'updated_at' => now(),
+                'ingress_port' => $port, 'ingress_server_port' => $port, 'updated_at' => now(),
             ]);
         }
 
-        return $ports;
+        return $port;
     }
 
     private function releaseFailedPorts(Server $ingress): void
@@ -550,21 +553,19 @@ class FulfillmentService
     private function portPool(Server $ingress): ?array
     {
         [$start, $end] = $this->portRange($ingress->port);
-        $listen = (int) $ingress->server_port;
-        if ($start < 1 || $start > $end || $end > 65535 || $listen < 1 || $listen + $end - $start > 65535) {
+        if ($start < 1 || $start > $end || $end > 65535) {
             return null;
         }
 
-        return [$start, $end, $listen];
+        return [$start, $end];
     }
 
-    private function freePorts(array $pool, array $usedPublic, array $usedListen): ?array
+    private function freePort(array $pool, array $usedPublic, array $usedListen): ?int
     {
-        [$start, $end, $listen] = $pool;
-        for ($public = $start; $public <= $end; $public++) {
-            $server = $listen + $public - $start;
-            if (!isset($usedPublic[$public]) && !isset($usedListen[$server])) {
-                return [$public, $server];
+        [$start, $end] = $pool;
+        for ($port = $start; $port <= $end; $port++) {
+            if (!isset($usedPublic[$port]) && !isset($usedListen[$port])) {
+                return $port;
             }
         }
 

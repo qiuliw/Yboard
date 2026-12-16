@@ -95,12 +95,9 @@
             {name: 'host', label: '对外连接地址', required: true, maxLength: 253, fullWidth: true},
             {name: 'port_start', label: '起始端口', type: 'number', min: 1, max: 65535, required: true},
             {name: 'port_end', label: '结束端口', type: 'number', min: 1, max: 65535, required: true},
-            {name: 'listen_start', label: '后端监听起点', type: 'number', min: 1, max: 65535,
-              placeholder: '默认与起始端口相同', fullWidth: true},
           ],
-          values: {host: item.ingress?.host ?? '', port_start: start, port_end: end, listen_start: item.ingress?.server_port ?? ''},
-          payload: values => ({host: values.host.trim(), port_start: Number(values.port_start), port_end: Number(values.port_end),
-            listen_start: values.listen_start === '' ? null : Number(values.listen_start)}),
+          values: {host: item.ingress?.host ?? '', port_start: start, port_end: end},
+          payload: values => ({host: values.host.trim(), port_start: Number(values.port_start), port_end: Number(values.port_end)}),
         };
       }
       case 'delete-policy':
@@ -466,7 +463,6 @@
             cell('服务器', item => item.name),
             cell('对外连接地址', item => item.ingress?.host),
             cell('端口池', item => item.ingress?.port),
-            cell('后端监听起点', item => item.ingress?.server_port),
             cell('状态', item => badge(item.is_active ? (item.ingress ? '已配置' : '待配置') : '已停用')),
             actions(item => edit(() => open('machine-ingress', item))),
           ],
