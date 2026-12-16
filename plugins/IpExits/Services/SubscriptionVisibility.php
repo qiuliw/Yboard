@@ -17,6 +17,7 @@ use Symfony\Component\Yaml\Yaml;
 class SubscriptionVisibility
 {
     private const LEGACY_PROTOCOL = 'Plugin\XsideExits\ManagedClashMeta';
+    private const COUNTRY_GROUP_SETTING = 'yboard-country-groups';
 
     public function useNativeTemplate(AbstractProtocol $protocol, array $parameters): AbstractProtocol
     {
@@ -39,7 +40,9 @@ class SubscriptionVisibility
         $exclusive = $servers->filter(fn ($server) =>
             in_array('yboard-exclusive', $server['tags'] ?? [], true) || in_array($server['id'] ?? null, $legacyIds, true)
         )->pluck('name')->all();
-        if (!$exclusive) {
+        $countryRouting = $protocol instanceof ClashMeta
+            && str_contains($response->getContent(), self::COUNTRY_GROUP_SETTING . ':');
+        if (!$exclusive && !$countryRouting) {
             return $response;
         }
         if ($protocol instanceof SingBox) {
@@ -59,11 +62,65 @@ class SubscriptionVisibility
         $catchAll = collect($config['rules'] ?? [])->first(fn ($rule) => str_starts_with($rule, 'MATCH,'));
         $root = $catchAll ? explode(',', $catchAll, 2)[1] : null;
         $config['proxy-groups'] = $this->appendExclusiveNodes($groups, array_intersect($exclusive, $present), $present, 'name', 'proxies', 'select', $root);
-        if ($config['proxy-groups'] !== $groups) {
+        if ($countryRouting) {
+            $automatic = $config[self::COUNTRY_GROUP_SETTING] ?? null;
+            unset($config[self::COUNTRY_GROUP_SETTING]);
+            if (is_string($automatic) && $root !== null) {
+                $config['proxy-groups'] = $this->groupSharedRoutes($config['proxy-groups'], $servers, $present, $exclusive, $root, $automatic);
+            }
+        }
+        if ($config['proxy-groups'] !== $groups || $countryRouting) {
             $response->setContent(Yaml::dump($config, 2, 4, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE));
         }
 
         return $response;
+    }
+
+    private function groupSharedRoutes(array $groups, Collection $servers, array $present, array $exclusive, string $root, string $automatic): array
+    {
+        $byName = array_column($groups, null, 'name');
+        if (($byName[$root]['type'] ?? null) !== 'select' || ($byName[$automatic]['type'] ?? null) !== 'url-test') {
+            return $groups;
+        }
+        $auto = $byName[$automatic];
+        $eligible = array_diff(array_intersect($auto['proxies'], $present), $exclusive);
+        $nodeIds = $servers->whereIn('name', $eligible)->pluck('id', 'name')->filter();
+        if ($nodeIds->isEmpty()) {
+            return $groups;
+        }
+        $countries = DB::table('ip_exit_links as links')
+            ->join('ip_resources as resources', 'links.resource_id', '=', 'resources.id')
+            ->whereIn('links.node_id', $nodeIds->values())->where('links.enabled', true)
+            ->where('resources.status', 'shared')->pluck('resources.country', 'links.node_id');
+        $members = [];
+        $replacements = [];
+        foreach ($nodeIds as $name => $id) {
+            $code = strtoupper((string) $countries->get($id));
+            $country = PlanFulfillmentSettings::COUNTRY_NAMES[$code] ?? $code;
+            if (!preg_match('/^[A-Z]{2}$/D', $code) || isset($byName[$country]) || in_array($country, $present, true)) {
+                continue;
+            }
+            $members[$country][] = $name;
+            $replacements[$name] = $country;
+        }
+        foreach (array_unique([$root, $automatic]) as $name) {
+            $group = &$byName[$name];
+            $group['proxies'] = array_values(array_unique(array_map(
+                fn ($member) => $replacements[$member] ?? $member, $group['proxies']
+            )));
+            if (isset($replacements[$group['default'] ?? ''])) {
+                $group['default'] = $replacements[$group['default']];
+            }
+            unset($group);
+        }
+        foreach ($members as $country => $nodes) {
+            $byName[$country] = [
+                'name' => $country, 'type' => 'load-balance', 'strategy' => 'round-robin', 'proxies' => $nodes,
+                'url' => $auto['url'] ?? 'https://www.gstatic.com/generate_204', 'interval' => $auto['interval'] ?? 300,
+            ];
+        }
+
+        return array_values($byName);
     }
 
     private function appendExclusiveNodes(
