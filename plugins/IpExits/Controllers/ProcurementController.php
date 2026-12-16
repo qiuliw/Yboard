@@ -96,30 +96,6 @@ class ProcurementController extends Controller
         return $this->success(['node_id' => $nodeId]);
     }
 
-    public function saveSharedDefaults(Request $request)
-    {
-        $data = $request->validate([
-            'template_id' => 'present|nullable|integer|min:1',
-            'group_id' => 'present|nullable|integer|min:1',
-        ]);
-        try {
-            DB::transaction(function () use ($data) {
-                $fulfillment = app(FulfillmentService::class);
-                if ($data['template_id'] !== null) {
-                    $fulfillment->sharedEntry($data['template_id']);
-                }
-                if ($data['group_id'] !== null) {
-                    $fulfillment->sharedGroups([$data['group_id']]);
-                }
-            });
-            admin_setting([FulfillmentService::SHARED_DEFAULTS => $data]);
-        } catch (\RuntimeException $e) {
-            return $this->fail([409, $e->getMessage()]);
-        }
-
-        return $this->success($data);
-    }
-
     public function updateSharedInventory(Request $request, string $resourceId)
     {
         $data = $request->validate([

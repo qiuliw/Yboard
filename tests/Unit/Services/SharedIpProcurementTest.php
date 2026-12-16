@@ -7,9 +7,7 @@ use App\Models\ServerGroup;
 use App\Models\ServerMachine;
 use App\Models\User;
 use App\Services\ServerService;
-use App\Support\Setting;
 use Illuminate\Foundation\Testing\RefreshDatabase;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
@@ -28,9 +26,6 @@ class SharedIpProcurementTest extends TestCase
     {
         parent::setUp();
         config(['app.key' => 'base64:' . base64_encode(random_bytes(32))]);
-        config(['cache.stores.redis' => ['driver' => 'array']]);
-        Cache::forgetDriver('redis');
-        $this->app->forgetInstance(Setting::class);
         Http::preventStrayRequests();
         foreach (glob(base_path('plugins/IpExits/database/migrations/*.php')) as $migration) {
             (require $migration)->up();
@@ -104,11 +99,6 @@ class SharedIpProcurementTest extends TestCase
             ->assertJsonPath('data.inventory.0.node_name', $node->name)
             ->assertJsonPath('data.inventory.0.shared_template_id', $template->id);
 
-        $this->putJson('/api/v1/ip-exits/inventory/shared-defaults', $payload)->assertOk();
-        $this->getJson('/api/v1/ip-exits/admin-data')->assertOk()
-            ->assertJsonPath('data.sharedDefaults.template_id', $template->id)
-            ->assertJsonPath('data.sharedDefaults.group_id', $group->id);
-
         $otherGroup = ServerGroup::forceCreate(['name' => 'Second group']);
         $otherUser->group_id = $otherGroup->id;
         $this->putJson($url, ['node_id' => $node->id, 'revision' => 1, 'template_id' => null,
@@ -152,6 +142,25 @@ class SharedIpProcurementTest extends TestCase
                 null, 503, ['message' => '供应商请求失败', 'http_status' => 503], 'unknown',
             ],
         ];
+    }
+
+    public function test_inventory_includes_assigned_dedicated_exits(): void
+    {
+        Sanctum::actingAs(new User(['is_admin' => true]));
+        $owner = User::create(['email' => 'owner@example.test', 'password' => 'fixture',
+            'uuid' => (string) Str::uuid(), 'token' => Str::random(32)]);
+        $resource = (string) Str::uuid();
+        $node = Server::create(['name' => 'Dedicated exit', 'type' => 'trojan', 'host' => 'entry.example.test',
+            'port' => '18520', 'server_port' => 18520, 'rate' => 1, 'tags' => ['yboard-exclusive']]);
+        DB::table('ip_resources')->insert(['id' => $resource, 'status' => 'bound', 'user_id' => $owner->id,
+            'provider_id' => $this->provider(), 'public_ip' => '192.0.2.20', 'expires_at' => now()->addDay()]);
+        DB::table('ip_exit_links')->insert(['node_id' => $node->id, 'resource_id' => $resource]);
+
+        $this->getJson('/api/v1/ip-exits/admin-data')->assertOk()
+            ->assertJsonPath('data.inventory.0.status', 'bound')
+            ->assertJsonPath('data.inventory.0.owner_email', $owner->email)
+            ->assertJsonPath('data.inventory.0.node_name', $node->name)
+            ->assertJsonPath('data.inventory.0.can_manage_share', false);
     }
 
     #[DataProvider('purchaseFailures')]
