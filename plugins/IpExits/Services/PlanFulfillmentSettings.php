@@ -11,7 +11,7 @@ use Plugin\IpExits\Models\PlanOption;
 
 class PlanFulfillmentSettings
 {
-    private const COUNTRY_NAMES = [
+    public const COUNTRY_NAMES = [
         'AU' => '澳大利亚', 'CA' => '加拿大', 'DE' => '德国', 'FR' => '法国',
         'GB' => '英国', 'HK' => '香港', 'JP' => '日本', 'KR' => '韩国',
         'MY' => '马来西亚', 'SG' => '新加坡', 'TW' => '台湾', 'US' => '美国',
