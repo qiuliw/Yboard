@@ -4,9 +4,10 @@ namespace Plugin\IpExits\Controllers;
 
 use App\Http\Controllers\Controller;
 use App\Models\Server;
-use App\Models\ServerGroup;
+use App\Models\ServerMachine;
 use Illuminate\Support\Facades\DB;
 use Plugin\IpExits\Models\FulfillmentPolicy;
+use Plugin\IpExits\Services\FulfillmentService;
 use Plugin\IpExits\Services\ProcurementService;
 use Plugin\IpExits\Services\WanzihkRequestException;
 
@@ -15,8 +16,10 @@ class AdminPageController extends Controller
     public function data()
     {
         $nodes = Server::whereNotIn('id', DB::table('ip_exit_links')->select('node_id'))
+            ->with('machine:id,name,is_active')
             ->orderBy('sort')->orderBy('name')->get(['id', 'name', 'enabled', 'machine_id']);
-        $sharedGroups = ServerGroup::orderBy('name')->get(['id', 'name']);
+        $sharedGroups = app(FulfillmentService::class)->sharedGroupQuery()->orderBy('name')->get(['id', 'name']);
+        $sharedDefaults = admin_setting(FulfillmentService::SHARED_DEFAULTS, []);
         $policies = FulfillmentPolicy::select(['id', 'name', 'server_id', 'mode', 'provider_id', 'country', 'city', 'days', 'product', 'business'])
             ->with('server:id,name')->withCount('planOptions')->orderBy('name')->get();
         $providers = DB::table('ip_providers')->orderBy('name')->get(['id', 'name', 'kind', 'user_id', 'enabled']);
@@ -26,12 +29,24 @@ class AdminPageController extends Controller
         $inventory = DB::table('ip_resources as resource')
             ->leftJoin('ip_exit_links as link', 'link.resource_id', '=', 'resource.id')
             ->leftJoin('v2_server as node', 'node.id', '=', 'link.node_id')
+            ->leftJoin('v2_server as entry', 'entry.id', '=', 'link.shared_template_id')
+            ->leftJoin((new ServerMachine())->getTable() . ' as machine', 'machine.id', '=', 'node.machine_id')
             ->where(fn ($query) => $query->where('resource.status', 'shared')
                 ->orWhere(fn ($available) => $available->where('resource.status', 'available')
                     ->whereNull('resource.user_id')->whereNull('resource.purchase_request_id')))
             ->orderByDesc('resource.updated_at')->limit(100)
             ->get(['resource.id', 'resource.provider_id', 'resource.public_ip', 'resource.external_id',
-                'resource.country', 'resource.city', 'resource.status', 'resource.expires_at', 'node.name as node_name']);
+                'resource.country', 'resource.city', 'resource.status', 'resource.expires_at', 'node.name as node_name',
+                'node.port as node_port', 'node.group_ids as node_groups', 'node.tags as node_tags', 'entry.name as entry_name',
+                'machine.name as machine_name', 'link.node_id', 'link.revision', 'link.shared_template_id'])
+            ->map(function ($resource) {
+                $resource->group_ids = json_decode($resource->node_groups ?? '[]', true);
+                $resource->can_manage_share = !$resource->node_name
+                    || in_array('yboard-shared', json_decode($resource->node_tags ?? '[]', true) ?? [], true);
+                unset($resource->node_tags, $resource->node_groups);
+
+                return $resource;
+            });
         $jobs = DB::table('ip_fulfillment_jobs as job')
             ->leftJoin('ip_requests as request', 'request.order_id', '=', 'job.order_id')
             ->leftJoin('v2_plan as plan', 'plan.id', '=', 'job.plan_id')
@@ -92,7 +107,7 @@ class AdminPageController extends Controller
         $requests = $requests->concat($inventoryPurchases)->sortByDesc('created_at')->take(50)->values();
 
         return $this->success(compact(
-            'nodes', 'sharedGroups', 'policies', 'providers', 'providerTypes', 'requests', 'inventory', 'jobs'
+            'nodes', 'sharedGroups', 'sharedDefaults', 'policies', 'providers', 'providerTypes', 'requests', 'inventory', 'jobs'
         ))->header('Cache-Control', 'private, no-store');
     }
 

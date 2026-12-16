@@ -18,6 +18,7 @@ use Plugin\IpExits\Models\PlanOption;
 
 class FulfillmentService
 {
+    public const SHARED_DEFAULTS = 'ip_shared_inventory_defaults';
     public function reserveOrder(Order $order, ?string $country = null): void
     {
         if ($order->period === Plan::PERIOD_RESET_TRAFFIC) {
@@ -229,27 +230,9 @@ class FulfillmentService
         }, 3);
     }
 
-    public function shareInventory(string $resourceId, int $templateId, int $groupId): int
+    public function shareInventory(string $resourceId, int $templateId, int|array $groupIds): int
     {
-        return DB::transaction(function () use ($resourceId, $templateId, $groupId) {
-            $template = Server::whereKey($templateId)->lockForUpdate()->first();
-            if (!$template || $template->enabled || !$template->machine_id
-                || DB::table('ip_exit_links')->where('node_id', $templateId)->exists()) {
-                throw new \RuntimeException('请选择已绑定服务器的停用入口节点');
-            }
-            if (!$this->lockMachine($template)?->is_active) {
-                throw new \RuntimeException('入口节点所在服务器未启用');
-            }
-            $this->releaseFailedPorts($template);
-            $pool = $this->portPool($template);
-            $ports = $pool ? $this->freePorts($pool, ...$this->usedPorts($template)) : null;
-            if (!$ports) {
-                throw new \RuntimeException('入口节点没有可用端口');
-            }
-            if (!ServerGroup::whereKey($groupId)->lockForUpdate()->first()) {
-                throw new \RuntimeException('共享权限组不存在');
-            }
-
+        return DB::transaction(function () use ($resourceId, $templateId, $groupIds) {
             $resource = DB::table('ip_resources')->where('id', $resourceId)->lockForUpdate()->first();
             if (!$resource || $resource->status !== 'available' || $resource->user_id || $resource->purchase_request_id
                 || !$resource->expires_at || Carbon::parse($resource->expires_at)->isPast()
@@ -257,16 +240,127 @@ class FulfillmentService
                 throw new \RuntimeException('出口已分配、已到期或不可用');
             }
 
-            $node = $this->exitNode($template, $resource, $ports, '共享 IP', 'yboard-shared');
-            $node->forceFill(['show' => true, 'enabled' => true, 'group_ids' => [(string) $groupId]])->save();
+            $groups = $this->sharedGroups((array) $groupIds);
+            $node = $this->newSharedNode($resource, $templateId);
+            $node->forceFill(['show' => true, 'enabled' => true, 'group_ids' => $groups])->save();
             DB::table('ip_exit_links')->insert([
-                'resource_id' => $resourceId, 'node_id' => $node->id, 'revision' => 1,
+                'resource_id' => $resourceId, 'node_id' => $node->id, 'revision' => 1, 'shared_template_id' => $templateId,
                 'enabled' => true, 'expires_at' => $resource->expires_at, 'created_at' => now(), 'updated_at' => now(),
             ]);
             DB::table('ip_resources')->where('id', $resourceId)->update(['status' => 'shared', 'updated_at' => now()]);
 
             return $node->id;
         }, 3);
+    }
+
+    public function updateSharedInventory(string $resourceId, int $nodeId, int $revision, ?int $templateId, array $groupIds): int
+    {
+        return DB::transaction(function () use ($resourceId, $nodeId, $revision, $templateId, $groupIds) {
+            [$resource, $link] = $this->sharedInventoryState($resourceId, $nodeId, $revision);
+            if (!$resource->expires_at || Carbon::parse($resource->expires_at)->isPast()) {
+                throw new \RuntimeException('出口已到期');
+            }
+            $groups = $this->sharedGroups($groupIds);
+            $node = Server::whereKey($link->node_id)->lockForUpdate()->first();
+            if ($node && !in_array('yboard-shared', $node->tags ?? [], true)) {
+                throw new \RuntimeException('节点归属已变更，请核对库存');
+            }
+            if (!$node && $templateId === null) {
+                throw new \RuntimeException('当前节点已删除，请选择新的入口节点');
+            }
+
+            $changes = ['revision' => $link->revision + 1, 'updated_at' => now()];
+            if ($templateId !== null && (!$node || (int) $link->shared_template_id !== $templateId)) {
+                $replacement = $this->newSharedNode($resource, $templateId);
+                if ($node) {
+                    $attributes = $replacement->only(array_keys($replacement->getAttributes()));
+                    unset($attributes['name']);
+                    $node->forceFill($attributes);
+                } else {
+                    $node = $replacement->forceFill(['show' => true, 'enabled' => true]);
+                }
+                $changes['shared_template_id'] = $templateId;
+            }
+
+            $node->forceFill(['group_ids' => $groups])->save();
+            DB::table('ip_exit_links')->where('resource_id', $resourceId)->update($changes + ['node_id' => $node->id]);
+            DB::table('ip_resources')->where('id', $resourceId)->update(['updated_at' => now()]);
+
+            return $node->id;
+        }, 3);
+    }
+
+    public function removeSharedInventory(string $resourceId, int $nodeId, int $revision): void
+    {
+        DB::transaction(function () use ($resourceId, $nodeId, $revision) {
+            [$resource, $link] = $this->sharedInventoryState($resourceId, $nodeId, $revision);
+            $node = Server::whereKey($link->node_id)->lockForUpdate()->first();
+            if ($node) {
+                if (!in_array('yboard-shared', $node->tags ?? [], true)) {
+                    throw new \RuntimeException('节点归属已变更，请核对库存');
+                }
+                $node->delete();
+            }
+            DB::table('ip_exit_links')->where('resource_id', $resourceId)->delete();
+            $status = $resource->expires_at && Carbon::parse($resource->expires_at)->isFuture() ? 'available' : 'expired';
+            DB::table('ip_resources')->where('id', $resourceId)->update(['status' => $status, 'updated_at' => now()]);
+        }, 3);
+    }
+
+    private function sharedInventoryState(string $resourceId, int $nodeId, int $revision): array
+    {
+        $resource = DB::table('ip_resources')->where('id', $resourceId)->lockForUpdate()->first();
+        $link = DB::table('ip_exit_links')->where('resource_id', $resourceId)->lockForUpdate()->first();
+        if (!$resource || $resource->status !== 'shared' || $resource->user_id || $resource->purchase_request_id
+            || !$link || (int) $link->node_id !== $nodeId || (int) $link->revision !== $revision) {
+            throw new \RuntimeException('共享状态已变化，请刷新库存后重试');
+        }
+
+        return [$resource, $link];
+    }
+
+    public function sharedGroupQuery(): \Illuminate\Database\Eloquent\Builder
+    {
+        return ServerGroup::where('name', 'not like', '%（勿分配用户）');
+    }
+
+    public function sharedGroups(array $groupIds): array
+    {
+        $ids = array_values(array_unique(array_map('strval', $groupIds)));
+        $groups = $this->sharedGroupQuery()->whereKey($ids)->orderBy('id')->lockForUpdate()->get(['id']);
+        if (!$ids || $groups->count() !== count($ids)) {
+            throw new \RuntimeException('共享权限组不存在');
+        }
+
+        return $ids;
+    }
+
+    public function sharedEntry(int $templateId): Server
+    {
+        $template = Server::whereKey($templateId)->lockForUpdate()->first();
+        if (!$template || $template->enabled || !$template->machine_id
+            || DB::table('ip_exit_links')->where('node_id', $templateId)->exists()) {
+            throw new \RuntimeException('请选择已绑定服务器的停用入口节点');
+        }
+        if (!$this->lockMachine($template)?->is_active || !$this->portPool($template)) {
+            throw new \RuntimeException('请检查入口节点的服务器状态和端口范围');
+        }
+
+        return $template;
+    }
+
+    private function newSharedNode(object $resource, int $templateId): Server
+    {
+        $template = $this->sharedEntry($templateId);
+        $this->releaseFailedPorts($template);
+        $ports = $this->freePorts($this->portPool($template), ...$this->usedPorts($template));
+        if (!$ports) {
+            throw new \RuntimeException('入口节点没有可用端口');
+        }
+
+        $country = PlanFulfillmentSettings::COUNTRY_NAMES[$resource->country] ?? $resource->country;
+
+        return $this->exitNode($template, $resource, $ports, $country ? "$country · 共享 IP" : '共享 IP', 'yboard-shared');
     }
 
     private function exitNode(Server $template, object $resource, array $ports, string $label, string $tag): Server
@@ -515,6 +609,7 @@ class FulfillmentService
             ->orderBy('expires_at')->limit(100)->pluck('resource_id');
         foreach ($ids as $resourceId) {
             DB::transaction(function () use ($resourceId) {
+                DB::table('ip_resources')->where('id', $resourceId)->lockForUpdate()->first();
                 $link = DB::table('ip_exit_links')->where('resource_id', $resourceId)
                     ->where('enabled', true)->where('expires_at', '<=', now())->lockForUpdate()->first();
                 if (!$link) {

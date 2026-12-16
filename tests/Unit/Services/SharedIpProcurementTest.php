@@ -7,7 +7,9 @@ use App\Models\ServerGroup;
 use App\Models\ServerMachine;
 use App\Models\User;
 use App\Services\ServerService;
+use App\Support\Setting;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
@@ -26,6 +28,9 @@ class SharedIpProcurementTest extends TestCase
     {
         parent::setUp();
         config(['app.key' => 'base64:' . base64_encode(random_bytes(32))]);
+        config(['cache.stores.redis' => ['driver' => 'array']]);
+        Cache::forgetDriver('redis');
+        $this->app->forgetInstance(Setting::class);
         Http::preventStrayRequests();
         foreach (glob(base_path('plugins/IpExits/database/migrations/*.php')) as $migration) {
             (require $migration)->up();
@@ -96,7 +101,38 @@ class SharedIpProcurementTest extends TestCase
         $this->assertNotContains($node->id, array_column(ServerService::getAvailableServers($otherUser), 'id'));
         $this->getJson('/api/v1/ip-exits/admin-data')->assertOk()
             ->assertJsonPath('data.requests.0.inventory_purchase', true)
-            ->assertJsonPath('data.inventory.0.node_name', $node->name);
+            ->assertJsonPath('data.inventory.0.node_name', $node->name)
+            ->assertJsonPath('data.inventory.0.shared_template_id', $template->id);
+
+        $this->putJson('/api/v1/ip-exits/inventory/shared-defaults', $payload)->assertOk();
+        $this->getJson('/api/v1/ip-exits/admin-data')->assertOk()
+            ->assertJsonPath('data.sharedDefaults.template_id', $template->id)
+            ->assertJsonPath('data.sharedDefaults.group_id', $group->id);
+
+        $otherGroup = ServerGroup::forceCreate(['name' => 'Second group']);
+        $otherUser->group_id = $otherGroup->id;
+        $this->putJson($url, ['node_id' => $node->id, 'revision' => 1, 'template_id' => null,
+            'group_ids' => [$group->id, $otherGroup->id]])->assertOk();
+        $this->assertSame('18511', (string) $node->refresh()->port);
+        $this->assertContains($node->id, array_column(ServerService::getAvailableServers($otherUser), 'id'));
+
+        $second = $template->replicate()->forceFill(['name' => 'Second entry', 'port' => '20000-20002', 'server_port' => 20000]);
+        $second->save();
+        $moved = ['node_id' => $node->id, 'revision' => 2, 'template_id' => $second->id, 'group_ids' => [$otherGroup->id]];
+        $this->putJson($url, $moved)->assertOk()->assertJsonPath('data.node_id', $node->id);
+        $this->assertSame('20000', (string) $node->refresh()->port);
+        $this->assertSame($resource->public_ip, $node->custom_outbounds[0]['settings']['servers'][0]['address']);
+        $this->assertNotContains($node->id, array_column(ServerService::getAvailableServers($sharedUser), 'id'));
+        $this->deleteJson($url, ['node_id' => $node->id, 'revision' => 2])->assertStatus(409);
+        $this->deleteJson($url, ['node_id' => $node->id, 'revision' => 3])->assertOk();
+        $this->assertDatabaseHas('ip_resources', ['id' => $resource->id, 'status' => 'available']);
+        $this->assertDatabaseMissing('v2_server', ['id' => $node->id]);
+        $this->assertDatabaseMissing('ip_exit_links', ['resource_id' => $resource->id]);
+
+        $response = $this->postJson($url, ['template_id' => $second->id, 'group_ids' => [$group->id, $otherGroup->id]])->assertOk();
+        $node = Server::findOrFail($response->json('data.node_id'));
+        $this->assertSame('20000', (string) $node->port);
+        Http::assertSentCount(4);
 
         $this->travel(31)->days();
         app(FulfillmentService::class)->sweep();
