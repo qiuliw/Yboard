@@ -45,7 +45,9 @@
   const matchingInventory = (data, item) => data.inventory.filter(ip =>
     ip.status === 'available' && ip.provider_id === item.purchase?.provider_id
   );
-  const sharedEntryNodes = data => data.nodes.filter(node => node.machine_id && !node.enabled);
+  const sharedEntryNodes = data => data.nodes.filter(node => node.machine?.is_active && !node.enabled);
+  const entryLabel = item => [item.entry_name ?? item.machine_name, item.node_port]
+    .filter(Boolean).join(' · ');
   const endpoint = (prefix, id, suffix = '') => `${prefix}/${encodeURIComponent(id)}${suffix}`;
 
   function describeDialog(type, item, data) {
@@ -147,17 +149,61 @@
           payload: values => ({...values, purchase_id: purchaseId, country: values.country.trim().toUpperCase() || null, days: Number(values.days)}),
         };
       }
-      case 'share-inventory':
+      case 'shared-defaults': {
+        const entries = options(sharedEntryNodes(data));
+        const groups = options(data.sharedGroups);
+        const defaultValue = (choices, value) => choices.some(([id]) => id === String(value)) ? String(value) : 'none';
         return {
-          title: '加入共享池', description: `出口 IP ${item.public_ip}`, path: endpoint('/inventory', item.id, '/share'),
-          method: 'POST', submitLabel: '加入共享池', success: '出口已加入共享池',
+          title: '共享池默认设置', description: '加入共享池时自动带出，可在提交前改选。',
+          path: '/inventory/shared-defaults', success: '默认设置已保存',
           fields: [
-            {name: 'template_id', label: '绑定入口节点', required: true, options: options(sharedEntryNodes(data)),
-              placeholder: '选择入口节点'},
-            {name: 'group_id', label: '共享权限组', required: true, options: options(data.sharedGroups), placeholder: '选择共享权限组'},
+            {name: 'template_id', label: '默认入口节点', options: [['none', '每次手动选择'], ...entries]},
+            {name: 'group_id', label: '默认共享权限组', options: [['none', '每次手动选择'], ...groups]},
           ],
-          values: {template_id: '', group_id: ''},
-          payload: values => ({template_id: Number(values.template_id), group_id: Number(values.group_id)}),
+          values: {
+            template_id: defaultValue(entries, data.sharedDefaults.template_id),
+            group_id: defaultValue(groups, data.sharedDefaults.group_id),
+          },
+          payload: values => ({
+            template_id: values.template_id === 'none' ? null : Number(values.template_id),
+            group_id: values.group_id === 'none' ? null : Number(values.group_id),
+          }),
+        };
+      }
+      case 'share-inventory':
+      case 'edit-shared-inventory': {
+        const editing = type === 'edit-shared-inventory';
+        const entries = options(sharedEntryNodes(data));
+        const groups = options(data.sharedGroups);
+        const defaultEntry = String(data.sharedDefaults.template_id ?? '');
+        const selectedGroups = editing ? item.group_ids ?? [] : [data.sharedDefaults.group_id];
+        return {
+          title: editing ? '编辑共享节点' : '加入共享池', description: `出口 IP ${item.public_ip}`,
+          path: endpoint('/inventory', item.id, '/share'), method: editing ? 'PUT' : 'POST',
+          submitLabel: editing ? '保存' : '加入共享池', success: editing ? '共享节点已更新' : '出口已加入共享池',
+          fields: [
+            {name: 'template_id', label: '绑定入口节点', required: true,
+              options: editing && item.node_name ? [['current', `保留当前入口 · ${entryLabel(item)}`], ...entries] : entries,
+              placeholder: '选择入口节点', hint: editing ? '换入口后，用户刷新订阅即可获取新地址。' : undefined},
+            {name: 'group_ids', label: '共享权限组', type: 'checkboxes', required: true, options: groups},
+          ],
+          values: {
+            template_id: editing && item.node_name ? 'current' : entries.some(([id]) => id === defaultEntry) ? defaultEntry : '',
+            group_ids: groups.filter(([id]) => selectedGroups.map(String).includes(id)).map(([id]) => id),
+          },
+          payload: values => ({
+            ...(editing ? {node_id: Number(item.node_id), revision: Number(item.revision)} : {}),
+            template_id: values.template_id === 'current' ? null : Number(values.template_id),
+            group_ids: values.group_ids.map(Number),
+          }),
+        };
+      }
+      case 'remove-shared-inventory':
+        return {
+          title: '移出共享池', description: `${item.public_ip} 将从用户订阅移除，未到期时可重新分配。`,
+          path: endpoint('/inventory', item.id, '/share'), method: 'DELETE', destructive: true,
+          submitLabel: '移出共享池', success: '出口已移出共享池',
+          payload: () => ({node_id: Number(item.node_id), revision: Number(item.revision)}),
         };
       case 'resolve':
         return {
@@ -211,7 +257,15 @@
           }
           const id = `${prefix}-${name}`;
           let control;
-          if (options) {
+          if (type === 'checkboxes') {
+            return h('fieldset', {key: name, className: 'space-y-2'},
+              h('legend', {className: 'text-sm font-medium'}, label),
+              options.map(([key, text]) => h('div', {key, className: 'flex items-center gap-2'},
+                h(ui.Checkbox, {id: `${id}-${key}`, name, checked: values[name].includes(key), disabled: busy,
+                  onCheckedChange: checked => update(name, checked === true
+                    ? [...values[name], key] : values[name].filter(value => value !== key))}),
+                h(ui.Label, {htmlFor: `${id}-${key}`}, text))));
+          } else if (options) {
             control = h(ui.Select, {
               value: values[name], disabled: busy || options.length === 0, onValueChange: value => update(name, value),
             }, h(ui.Trigger, {id, name, 'aria-required': required, 'aria-describedby': hint ? `${id}-hint` : undefined}, h(ui.Value, {placeholder})),
@@ -262,7 +316,7 @@
     );
   }
 
-  function describeTable(tab, data, open, run, {edit, remove, more, badge, details}) {
+  function describeTable(tab, data, open, run, {edit, remove, more, menu, badge, details}) {
     const cell = (name, get, filter = get) => ({name, get, filter});
     const actions = get => ({name: '操作', get, actions: true});
     const state = item => states[item.status] ?? item.status;
@@ -338,7 +392,8 @@
             }),
           ],
         };
-      case 'inventory':
+      case 'inventory': {
+        const groupNames = new Map(data.sharedGroups.map(group => [String(group.id), group.name]));
         return {
           add: '采购到库存', editor: 'inventory-purchase',
           columns: [
@@ -348,13 +403,23 @@
             cell('地区', region),
             cell('状态', showStatus, state),
             cell('共享节点', item => item.node_name),
+            cell('入口', item => entryLabel(item) || null),
+            cell('共享权限组', item => item.group_ids?.map(id => groupNames.get(String(id))).filter(Boolean).join('、') || null),
             cell('到期时间', item => item.expires_at),
-            actions(item => item.status === 'available' ? more('加入共享池', () => open('share-inventory', item), {
-              opensDialog: true, disabled: !sharedEntryNodes(data).length || !data.sharedGroups.length,
-              reason: !sharedEntryNodes(data).length ? '请先配置已绑定服务器的停用入口节点。' : undefined,
-            }) : null),
+            actions(item => {
+              if (item.status === 'available') return more('加入共享池', () => open('share-inventory', item), {
+                opensDialog: true, disabled: !sharedEntryNodes(data).length || !data.sharedGroups.length,
+                reason: !sharedEntryNodes(data).length ? '请先配置已绑定服务器的停用入口节点。' : undefined,
+              });
+              if (!item.node_id || !item.can_manage_share) return null;
+              return menu([
+                {label: '编辑入口与权限组', onSelect: () => open('edit-shared-inventory', item), opensDialog: true},
+                {label: '移出共享池', onSelect: () => open('remove-shared-inventory', item), opensDialog: true},
+              ]);
+            }),
           ],
         };
+      }
       case 'jobs':
         return {
           columns: [
@@ -377,7 +442,7 @@
     }
   }
 
-  function ActionMenu({react, ui, label, onSelect, busy, disabled, reason, opensDialog}) {
+  function ActionMenu({react, ui, items, busy}) {
     const h = react.createElement;
     const [open, setOpen] = react.useState(false);
     const openAfterClose = react.useRef(null);
@@ -399,14 +464,14 @@
           open();
         },
       },
-        h(ui.MenuItem, {
+        items.map(({label, onSelect, disabled, reason, opensDialog}) => h(react.Fragment, {key: label}, h(ui.MenuItem, {
           className: 'cursor-pointer', disabled: busy || disabled, 'aria-haspopup': opensDialog ? 'dialog' : undefined,
           onSelect: () => {
             if (opensDialog) openAfterClose.current = onSelect;
             else onSelect();
           },
         }, label),
-        reason ? h('p', {className: 'px-2 pb-1 text-xs text-muted-foreground'}, reason) : null,
+        reason ? h('p', {className: 'px-2 pb-1 text-xs text-muted-foreground'}, reason) : null)),
       ),
     );
   }
@@ -423,13 +488,14 @@
       variant: 'ghost', size: 'icon', className: 'h-8 w-8 hover:bg-red-100 dark:hover:bg-red-900',
       onClick, disabled: busy || Boolean(reason), 'aria-label': '删除', 'aria-haspopup': 'dialog', title: '删除',
     }, h(ui.DeleteIcon, {className: 'h-4 w-4 text-muted-foreground hover:text-red-600 dark:hover:text-red-400', 'aria-hidden': true})));
-    const more = (label, onSelect, options) => h(ActionMenu, {key: label, react, ui, label, onSelect, busy, ...options});
+    const menu = items => h(ActionMenu, {react, ui, items, busy});
+    const more = (label, onSelect, options) => menu([{label, onSelect, ...options}]);
     const badge = (label, variant = 'secondary') => h(ui.Badge, {variant}, label);
     const details = (label, onClick) => h(ui.Button, {
       variant: 'link', size: 'sm', className: 'h-auto px-0 underline', onClick, 'aria-haspopup': 'dialog',
       'aria-label': `${label}，查看采购详情`, title: '查看采购详情',
     }, label);
-    const config = describeTable(tab, data, open, run, {edit, remove, more, badge, details});
+    const config = describeTable(tab, data, open, run, {edit, remove, more, menu, badge, details});
     const columns = config.columns.map(({name, get, filter, actions}) => actions ? {
       id: 'actions',
       size: 80,
@@ -466,6 +532,9 @@
           variant: 'outline', size: 'sm', className: 'gap-2', disabled: busy,
           onClick: () => open(config.editor), 'aria-haspopup': 'dialog',
         }, h(ui.PlusIcon, {className: 'size-3.5', 'aria-hidden': true}), config.add) : null,
+        tab === 'inventory' ? h(ui.Button, {
+          variant: 'outline', size: 'sm', disabled: busy, onClick: () => open('shared-defaults'), 'aria-haspopup': 'dialog',
+        }, '共享池默认设置') : null,
         h(ui.Input, {
           type: 'search', className: 'h-8 w-[150px] lg:w-[250px]',
           value: query, placeholder: `搜索${title}…`, 'aria-label': `搜索${title}`,

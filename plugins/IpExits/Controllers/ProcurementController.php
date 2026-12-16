@@ -82,16 +82,76 @@ class ProcurementController extends Controller
     public function shareInventory(Request $request, string $resourceId)
     {
         $data = $request->validate([
-            'template_id' => 'required|integer',
-            'group_id' => 'required|integer',
+            'template_id' => 'required|integer|min:1',
+            'group_id' => 'required_without:group_ids|integer|min:1',
+            'group_ids' => 'required_without:group_id|array|min:1|max:50',
+            'group_ids.*' => 'required|integer|min:1|distinct',
         ]);
         try {
-            $nodeId = app(FulfillmentService::class)->shareInventory($resourceId, $data['template_id'], $data['group_id']);
+            $nodeId = app(FulfillmentService::class)->shareInventory($resourceId, $data['template_id'], $data['group_ids'] ?? $data['group_id']);
         } catch (\RuntimeException $e) {
             return $this->fail([409, $e->getMessage()]);
         }
 
         return $this->success(['node_id' => $nodeId]);
+    }
+
+    public function saveSharedDefaults(Request $request)
+    {
+        $data = $request->validate([
+            'template_id' => 'present|nullable|integer|min:1',
+            'group_id' => 'present|nullable|integer|min:1',
+        ]);
+        try {
+            DB::transaction(function () use ($data) {
+                $fulfillment = app(FulfillmentService::class);
+                if ($data['template_id'] !== null) {
+                    $fulfillment->sharedEntry($data['template_id']);
+                }
+                if ($data['group_id'] !== null) {
+                    $fulfillment->sharedGroups([$data['group_id']]);
+                }
+            });
+            admin_setting([FulfillmentService::SHARED_DEFAULTS => $data]);
+        } catch (\RuntimeException $e) {
+            return $this->fail([409, $e->getMessage()]);
+        }
+
+        return $this->success($data);
+    }
+
+    public function updateSharedInventory(Request $request, string $resourceId)
+    {
+        $data = $request->validate([
+            'node_id' => 'required|integer|min:1',
+            'revision' => 'required|integer|min:0',
+            'template_id' => 'nullable|integer|min:1',
+            'group_ids' => 'required|array|min:1|max:50',
+            'group_ids.*' => 'required|integer|min:1|distinct',
+        ]);
+        try {
+            $nodeId = app(FulfillmentService::class)->updateSharedInventory($resourceId, $data['node_id'],
+                $data['revision'], $data['template_id'] ?? null, $data['group_ids']);
+        } catch (\RuntimeException $e) {
+            return $this->fail([409, $e->getMessage()]);
+        }
+
+        return $this->success(['node_id' => $nodeId]);
+    }
+
+    public function removeSharedInventory(Request $request, string $resourceId)
+    {
+        $data = $request->validate([
+            'node_id' => 'required|integer|min:1',
+            'revision' => 'required|integer|min:0',
+        ]);
+        try {
+            app(FulfillmentService::class)->removeSharedInventory($resourceId, $data['node_id'], $data['revision']);
+        } catch (\RuntimeException $e) {
+            return $this->fail([409, $e->getMessage()]);
+        }
+
+        return $this->success(true);
     }
 
     public function resolvePurchase(Request $request, string $requestId)
