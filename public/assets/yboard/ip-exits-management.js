@@ -29,6 +29,8 @@
     cancelled: '已取消',
     available: '在库',
     shared: '已加入共享池',
+    bound: '已分配独享',
+    reserved: '已预留',
   };
   const region = item => [item.country, item.city].filter(Boolean).join(' ') || '—';
   const requestNumber = item => item.inventory_purchase
@@ -149,34 +151,12 @@
           payload: values => ({...values, purchase_id: purchaseId, country: values.country.trim().toUpperCase() || null, days: Number(values.days)}),
         };
       }
-      case 'shared-defaults': {
-        const entries = options(sharedEntryNodes(data));
-        const groups = options(data.sharedGroups);
-        const defaultValue = (choices, value) => choices.some(([id]) => id === String(value)) ? String(value) : 'none';
-        return {
-          title: '共享池默认设置', description: '加入共享池时自动带出，可在提交前改选。',
-          path: '/inventory/shared-defaults', success: '默认设置已保存',
-          fields: [
-            {name: 'template_id', label: '默认入口节点', options: [['none', '每次手动选择'], ...entries]},
-            {name: 'group_id', label: '默认共享权限组', options: [['none', '每次手动选择'], ...groups]},
-          ],
-          values: {
-            template_id: defaultValue(entries, data.sharedDefaults.template_id),
-            group_id: defaultValue(groups, data.sharedDefaults.group_id),
-          },
-          payload: values => ({
-            template_id: values.template_id === 'none' ? null : Number(values.template_id),
-            group_id: values.group_id === 'none' ? null : Number(values.group_id),
-          }),
-        };
-      }
       case 'share-inventory':
       case 'edit-shared-inventory': {
         const editing = type === 'edit-shared-inventory';
         const entries = options(sharedEntryNodes(data));
         const groups = options(data.sharedGroups);
-        const defaultEntry = String(data.sharedDefaults.template_id ?? '');
-        const selectedGroups = editing ? item.group_ids ?? [] : [data.sharedDefaults.group_id];
+        const selectedGroups = editing ? (item.group_ids ?? []).map(String) : [];
         return {
           title: editing ? '编辑共享节点' : '加入共享池', description: `出口 IP ${item.public_ip}`,
           path: endpoint('/inventory', item.id, '/share'), method: editing ? 'PUT' : 'POST',
@@ -188,8 +168,8 @@
             {name: 'group_ids', label: '共享权限组', type: 'checkboxes', required: true, options: groups},
           ],
           values: {
-            template_id: editing && item.node_name ? 'current' : entries.some(([id]) => id === defaultEntry) ? defaultEntry : '',
-            group_ids: groups.filter(([id]) => selectedGroups.map(String).includes(id)).map(([id]) => id),
+            template_id: editing && item.node_name ? 'current' : '',
+            group_ids: groups.filter(([id]) => selectedGroups.includes(id)).map(([id]) => id),
           },
           payload: values => ({
             ...(editing ? {node_id: Number(item.node_id), revision: Number(item.revision)} : {}),
@@ -402,7 +382,8 @@
             cell('外部 ID', item => item.external_id),
             cell('地区', region),
             cell('状态', showStatus, state),
-            cell('共享节点', item => item.node_name),
+            cell('使用者', item => item.owner_email ?? (item.owner_id ? `用户 #${item.owner_id}` : null)),
+            cell('节点', item => item.node_name),
             cell('入口', item => entryLabel(item) || null),
             cell('共享权限组', item => item.group_ids?.map(id => groupNames.get(String(id))).filter(Boolean).join('、') || null),
             cell('到期时间', item => item.expires_at),
@@ -532,9 +513,6 @@
           variant: 'outline', size: 'sm', className: 'gap-2', disabled: busy,
           onClick: () => open(config.editor), 'aria-haspopup': 'dialog',
         }, h(ui.PlusIcon, {className: 'size-3.5', 'aria-hidden': true}), config.add) : null,
-        tab === 'inventory' ? h(ui.Button, {
-          variant: 'outline', size: 'sm', disabled: busy, onClick: () => open('shared-defaults'), 'aria-haspopup': 'dialog',
-        }, '共享池默认设置') : null,
         h(ui.Input, {
           type: 'search', className: 'h-8 w-[150px] lg:w-[250px]',
           value: query, placeholder: `搜索${title}…`, 'aria-label': `搜索${title}`,

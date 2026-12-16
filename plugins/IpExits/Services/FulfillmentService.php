@@ -18,7 +18,6 @@ use Plugin\IpExits\Models\PlanOption;
 
 class FulfillmentService
 {
-    public const SHARED_DEFAULTS = 'ip_shared_inventory_defaults';
     public function reserveOrder(Order $order, ?string $country = null): void
     {
         if ($order->period === Plan::PERIOD_RESET_TRAFFIC) {
