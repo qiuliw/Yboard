@@ -66,7 +66,7 @@ class SubscriptionVisibility
             $automatic = $config[self::COUNTRY_GROUP_SETTING] ?? null;
             unset($config[self::COUNTRY_GROUP_SETTING]);
             if (is_string($automatic) && $root !== null) {
-                $config['proxy-groups'] = $this->groupSharedRoutes($config['proxy-groups'], $servers, $present, $exclusive, $root, $automatic);
+                $config['proxy-groups'] = $this->appendCountryGroups($config['proxy-groups'], $servers, $present, $exclusive, $root, $automatic);
             }
         }
         if ($config['proxy-groups'] !== $groups || $countryRouting) {
@@ -76,7 +76,7 @@ class SubscriptionVisibility
         return $response;
     }
 
-    private function groupSharedRoutes(array $groups, Collection $servers, array $present, array $exclusive, string $root, string $automatic): array
+    private function appendCountryGroups(array $groups, Collection $servers, array $present, array $exclusive, string $root, string $automatic): array
     {
         $byName = array_column($groups, null, 'name');
         if (($byName[$root]['type'] ?? null) !== 'select' || ($byName[$automatic]['type'] ?? null) !== 'url-test') {
@@ -93,7 +93,6 @@ class SubscriptionVisibility
             ->whereIn('links.node_id', $nodeIds->values())->where('links.enabled', true)
             ->where('resources.status', 'shared')->pluck('resources.country', 'links.node_id');
         $members = [];
-        $replacements = [];
         foreach ($nodeIds as $name => $id) {
             $code = strtoupper((string) $countries->get($id));
             $country = PlanFulfillmentSettings::COUNTRY_NAMES[$code] ?? $code;
@@ -101,18 +100,11 @@ class SubscriptionVisibility
                 continue;
             }
             $members[$country][] = $name;
-            $replacements[$name] = $country;
         }
-        foreach (array_unique([$root, $automatic]) as $name) {
-            $group = &$byName[$name];
-            $group['proxies'] = array_values(array_unique(array_map(
-                fn ($member) => $replacements[$member] ?? $member, $group['proxies']
-            )));
-            if (isset($replacements[$group['default'] ?? ''])) {
-                $group['default'] = $replacements[$group['default']];
-            }
-            unset($group);
-        }
+        $rootMembers = $byName[$root]['proxies'];
+        $firstNode = array_key_first(array_intersect($rootMembers, $present));
+        array_splice($rootMembers, $firstNode ?? count($rootMembers), 0, array_keys($members));
+        $byName[$root]['proxies'] = $rootMembers;
         foreach ($members as $country => $nodes) {
             $byName[$country] = [
                 'name' => $country, 'type' => 'load-balance', 'strategy' => 'round-robin', 'proxies' => $nodes,
