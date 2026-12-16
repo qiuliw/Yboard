@@ -136,7 +136,7 @@
         const providers = options(providerOptions(data));
         const purchaseId = crypto.randomUUID();
         return {
-          title: '采购到库存', description: '向所选供应商采购一个出口。采购成功后可在库存中加入共享池。',
+          title: '采购到库存', description: '采购后可分配给共享权限组或单个用户。',
           path: '/inventory/purchase', method: 'POST', submitLabel: '确认采购', success: '出口已加入库存', columns: 2,
           fields: [
             {name: 'provider_id', label: '采购供应商', options: providers, required: true, placeholder: '选择供应商',
@@ -178,6 +178,30 @@
           }),
         };
       }
+      case 'assign-inventory-user':
+        return {
+          title: '分配给用户', description: `出口 IP ${item.public_ip} · 库存有效期至 ${item.expires_at ?? '—'}`,
+          path: endpoint('/inventory', item.id, '/assign-user'), method: 'POST', submitLabel: '确认分配', success: '独享 IP 已分配',
+          fields: [
+            {name: 'email', label: '用户邮箱', type: 'email', required: true, maxLength: 254, autoComplete: 'off'},
+            {name: 'template_id', label: '绑定入口节点', required: true, options: options(sharedEntryNodes(data)), placeholder: '选择入口节点'},
+          ],
+          values: {email: '', template_id: ''},
+          payload: values => ({email: values.email.trim(), template_id: Number(values.template_id)}),
+        };
+      case 'inventory-allocation-details':
+        return {
+          title: '独享分配详情', description: `出口 IP ${item.public_ip}`,
+          allocationDetails: [
+            ['状态', states[item.status] ?? item.status],
+            ['用户', item.owner_email ?? (item.owner_id ? `用户 #${item.owner_id}` : null)],
+            ['订单', item.trade_no],
+            ['节点', item.node_name],
+            ['入口', entryLabel(item)],
+            ['授权到期', item.access_expires_at],
+            ['库存到期', item.expires_at],
+          ].filter(([, value]) => value != null && value !== ''),
+        };
       case 'remove-shared-inventory':
         return {
           title: '移出共享池', description: `${item.public_ip} 将从用户订阅移除，未到期时可重新分配。`,
@@ -296,6 +320,18 @@
     );
   }
 
+  function AllocationDetails({react, ui, dialog, onClose}) {
+    const h = react.createElement;
+    return h(ui.Dialog, {open: true, onOpenChange: opened => { if (!opened) onClose(); }},
+      h(ui.DialogPanel, {title: dialog.title, description: dialog.description, showFooter: false},
+        h('dl', {className: 'grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm'},
+          dialog.allocationDetails.map(([label, value]) => h(react.Fragment, {key: label},
+            h('dt', {className: 'text-muted-foreground'}, label), h('dd', {className: 'break-all'}, value)))),
+        h('div', {className: 'flex justify-end'}, h(ui.Button, {variant: 'outline', size: 'sm', onClick: onClose}, '关闭')),
+      ),
+    );
+  }
+
   function describeTable(tab, data, open, run, {edit, remove, more, menu, badge, details}) {
     const cell = (name, get, filter = get) => ({name, get, filter});
     const actions = get => ({name: '操作', get, actions: true});
@@ -374,6 +410,7 @@
         };
       case 'inventory': {
         const groupNames = new Map(data.sharedGroups.map(group => [String(group.id), group.name]));
+        const hasEntry = sharedEntryNodes(data).length > 0;
         return {
           add: '采购到库存', editor: 'inventory-purchase',
           columns: [
@@ -388,10 +425,13 @@
             cell('共享权限组', item => item.group_ids?.map(id => groupNames.get(String(id))).filter(Boolean).join('、') || null),
             cell('到期时间', item => item.expires_at),
             actions(item => {
-              if (item.status === 'available') return more('加入共享池', () => open('share-inventory', item), {
-                opensDialog: true, disabled: !sharedEntryNodes(data).length || !data.sharedGroups.length,
-                reason: !sharedEntryNodes(data).length ? '请先配置已绑定服务器的停用入口节点。' : undefined,
-              });
+              if (item.status === 'available') return menu([
+                {label: '加入共享池', onSelect: () => open('share-inventory', item), opensDialog: true,
+                  disabled: !hasEntry || !data.sharedGroups.length},
+                {label: '分配给用户', onSelect: () => open('assign-inventory-user', item), opensDialog: true,
+                  disabled: !hasEntry, reason: !hasEntry ? '请先配置已绑定服务器的停用入口节点。' : undefined},
+              ]);
+              if (item.owner_id) return more('查看分配', () => open('inventory-allocation-details', item), {opensDialog: true});
               if (!item.node_id || !item.can_manage_share) return null;
               return menu([
                 {label: '编辑入口与权限组', onSelect: () => open('edit-shared-inventory', item), opensDialog: true},
@@ -612,7 +652,8 @@
           )
         ),
       ) : loading ? h('div', {role: 'status', className: 'rounded-md border p-6 text-sm text-muted-foreground'}, '正在加载…') : null,
-      dialog?.purchaseDetails ? h(PurchaseDetails, {react, ui, dialog, onClose: close}) : dialog ? h(Editor, {
+      dialog?.purchaseDetails ? h(PurchaseDetails, {react, ui, dialog, onClose: close})
+        : dialog?.allocationDetails ? h(AllocationDetails, {react, ui, dialog, onClose: close}) : dialog ? h(Editor, {
         react, ui, dialog, busy, error: dialogError, onClose: close,
         onSave: body => run(dialog.path, dialog.method ?? 'PUT', body, dialog.success),
       }) : null,

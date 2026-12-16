@@ -2,12 +2,14 @@
 
 namespace Tests\Unit\Services;
 
+use App\Models\Plan;
 use App\Models\Server;
 use App\Models\ServerGroup;
 use App\Models\ServerMachine;
 use App\Models\User;
 use App\Services\ServerService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
@@ -144,23 +146,50 @@ class SharedIpProcurementTest extends TestCase
         ];
     }
 
-    public function test_inventory_includes_assigned_dedicated_exits(): void
+    public function test_available_inventory_can_be_assigned_to_one_user(): void
     {
         Sanctum::actingAs(new User(['is_admin' => true]));
+        $group = ServerGroup::forceCreate(['name' => 'Shared']);
+        $plan = Plan::create(['name' => 'Regular', 'group_id' => $group->id, 'transfer_enable' => 10]);
         $owner = User::create(['email' => 'owner@example.test', 'password' => 'fixture',
-            'uuid' => (string) Str::uuid(), 'token' => Str::random(32)]);
+            'uuid' => (string) Str::uuid(), 'token' => Str::random(32), 'plan_id' => $plan->id,
+            'group_id' => $group->id, 'expired_at' => now()->addDay()->timestamp, 'transfer_enable' => 1024]);
+        $other = $owner->replicate()->forceFill(['email' => 'other@example.test', 'uuid' => (string) Str::uuid(), 'token' => Str::random(32)]);
+        $other->save();
+        $machine = ServerMachine::create(['name' => 'Entry server', 'token' => Str::random(32), 'is_active' => true]);
+        $entry = Server::create(['name' => 'Entry', 'type' => 'trojan', 'host' => 'entry.example.test', 'port' => '18520-18521',
+            'server_port' => 18520, 'rate' => 1, 'machine_id' => $machine->id, 'show' => false, 'enabled' => false]);
         $resource = (string) Str::uuid();
-        $node = Server::create(['name' => 'Dedicated exit', 'type' => 'trojan', 'host' => 'entry.example.test',
-            'port' => '18520', 'server_port' => 18520, 'rate' => 1, 'tags' => ['yboard-exclusive']]);
-        DB::table('ip_resources')->insert(['id' => $resource, 'status' => 'bound', 'user_id' => $owner->id,
-            'provider_id' => $this->provider(), 'public_ip' => '192.0.2.20', 'expires_at' => now()->addDay()]);
-        DB::table('ip_exit_links')->insert(['node_id' => $node->id, 'resource_id' => $resource]);
+        $endpoint = Crypt::encryptString(json_encode(['host' => '192.0.2.20', 'port' => 1080, 'username' => 'fixture', 'password' => 'fixture']));
+        DB::table('ip_resources')->insert(['id' => $resource, 'status' => 'available',
+            'provider_id' => $this->provider(), 'public_ip' => '192.0.2.20', 'expires_at' => now()->addDays(2),
+            'meta' => json_encode(['endpoint' => $endpoint])]);
+
+        $url = "/api/v1/ip-exits/inventory/{$resource}/assign-user";
+        $payload = ['email' => 'OWNER@example.test', 'template_id' => $entry->id];
+        $response = $this->postJson($url, $payload)->assertOk();
+        $node = Server::findOrFail($response->json('data.node_id'));
+        $this->postJson($url, ['email' => $other->email, 'template_id' => $entry->id])->assertStatus(409);
+        $this->assertDatabaseHas('ip_subscription_grants', ['resource_id' => $resource, 'user_id' => $owner->id, 'order_id' => null]);
+        $this->assertDatabaseCount('ip_subscription_grants', 1);
+        $this->assertDatabaseCount('ip_requests', 0);
+        $this->assertSame($group->id, $owner->refresh()->group_id);
+        $this->assertSame([$owner->id], ServerService::getAvailableUsers($node)->pluck('id')->all());
+        $this->assertContains($node->id, array_column(ServerService::getAvailableServers($owner), 'id'));
+        $this->assertNotContains($node->id, array_column(ServerService::getAvailableServers($other), 'id'));
+        Http::assertNothingSent();
 
         $this->getJson('/api/v1/ip-exits/admin-data')->assertOk()
             ->assertJsonPath('data.inventory.0.status', 'bound')
             ->assertJsonPath('data.inventory.0.owner_email', $owner->email)
             ->assertJsonPath('data.inventory.0.node_name', $node->name)
+            ->assertJsonPath('data.inventory.0.access_expires_at', gmdate('Y-m-d H:i:s', $owner->expired_at))
             ->assertJsonPath('data.inventory.0.can_manage_share', false);
+
+        $this->travel(2)->days();
+        app(FulfillmentService::class)->sweep();
+        $this->assertDatabaseHas('ip_subscription_grants', ['resource_id' => $resource, 'status' => 'expired']);
+        $this->assertDatabaseMissing('v2_server', ['id' => $node->id]);
     }
 
     #[DataProvider('purchaseFailures')]

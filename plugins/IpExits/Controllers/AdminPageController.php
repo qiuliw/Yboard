@@ -40,7 +40,7 @@ class AdminPageController extends Controller
             ->get(['resource.id', 'resource.provider_id', 'resource.public_ip', 'resource.external_id',
                 'resource.country', 'resource.city', 'resource.status', 'resource.expires_at', 'node.name as node_name',
                 'node.port as node_port', 'node.group_ids as node_groups', 'node.tags as node_tags', 'entry.name as entry_name',
-                'machine.name as machine_name', 'link.node_id', 'link.revision', 'link.shared_template_id',
+                'machine.name as machine_name', 'link.node_id', 'link.revision', 'link.shared_template_id', 'link.expires_at as access_expires_at',
                 'owner.email as owner_email', 'request.trade_no', DB::raw('COALESCE(resource.user_id, request.user_id) as owner_id')])
             ->map(function ($resource) {
                 $resource->group_ids = json_decode($resource->node_groups ?? '[]', true);
