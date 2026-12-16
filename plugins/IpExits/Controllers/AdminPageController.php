@@ -17,7 +17,7 @@ class AdminPageController extends Controller
         $machines = ServerMachine::orderBy('name')->get(['id', 'name', 'is_active', 'ip_ingress'])
             ->map(fn (ServerMachine $machine) => $machine->only(['id', 'name', 'is_active']) + [
                 'ingress' => $machine->ip_ingress ? array_intersect_key($machine->ip_ingress,
-                    array_flip(['host', 'port', 'server_port'])) : null,
+                    array_flip(['host', 'port'])) : null,
             ]);
         $sharedGroups = app(FulfillmentService::class)->sharedGroupQuery()->orderBy('name')->get(['id', 'name']);
         $policies = FulfillmentPolicy::select(['id', 'name', 'machine_id', 'mode', 'provider_id', 'country', 'city', 'days', 'product', 'business'])

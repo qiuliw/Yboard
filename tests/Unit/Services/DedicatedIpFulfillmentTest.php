@@ -77,7 +77,7 @@ class DedicatedIpFulfillmentTest extends TestCase
             'name' => 'Test machine', 'token' => Str::random(32), 'is_active' => true,
             'ip_ingress' => [
                 'type' => 'trojan', 'host' => 'entrance.example.com',
-                'port' => '18510-18519', 'server_port' => 19410, 'rate' => 1, 'tags' => ['test-template'],
+                'port' => '18510-18519', 'rate' => 1, 'tags' => ['test-template'],
                 'custom_routes' => [
                     ['type' => 'field', 'domain' => ['domain:example.net'], 'outboundTag' => 'direct'],
                     ['type' => 'field', 'network' => 'tcp,udp', 'outboundTag' => 'direct'],
@@ -183,7 +183,7 @@ class DedicatedIpFulfillmentTest extends TestCase
         $this->assertSame($machine->ip_ingress['host'], $owned->host);
         $this->assertSame($machine->id, $owned->machine_id);
         $this->assertSame('18511', (string) $owned->port);
-        $this->assertSame(19411, (int) $owned->server_port);
+        $this->assertSame(18511, (int) $owned->server_port);
         $this->assertContains('test-template', $owned->tags);
         $this->assertCount(2, $owned->custom_routes);
         $this->assertSame(['domain:example.net'], $owned->custom_routes[0]['domain']);

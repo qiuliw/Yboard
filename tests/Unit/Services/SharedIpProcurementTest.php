@@ -63,8 +63,7 @@ class SharedIpProcurementTest extends TestCase
 
         $machine = ServerMachine::create([
             'name' => 'Entry server', 'token' => Str::random(32), 'is_active' => true,
-            'ip_ingress' => ['type' => 'trojan', 'host' => 'entry.example.test', 'port' => '18510-18512',
-                'server_port' => 19410, 'rate' => 1],
+            'ip_ingress' => ['type' => 'trojan', 'host' => 'entry.example.test', 'port' => '18510-18512', 'rate' => 1],
         ]);
         Server::create([
             'name' => 'Existing node', 'type' => 'trojan', 'host' => $machine->ip_ingress['host'],
@@ -77,7 +76,7 @@ class SharedIpProcurementTest extends TestCase
         $response = $this->postJson($url, $payload)->assertOk();
         $node = Server::findOrFail($response->json('data.node_id'));
         $this->assertSame('18511', (string) $node->port);
-        $this->assertSame(19411, (int) $node->server_port);
+        $this->assertSame(18511, (int) $node->server_port);
         $this->assertSame($machine->id, $node->machine_id);
         $this->assertSame([(string) $group->id], $node->group_ids);
         $this->assertTrue($node->show);
@@ -110,7 +109,7 @@ class SharedIpProcurementTest extends TestCase
 
         $second = ServerMachine::create([
             'name' => 'Second entry', 'token' => Str::random(32), 'is_active' => true,
-            'ip_ingress' => array_replace($machine->ip_ingress, ['port' => '20000-20002', 'server_port' => 20000]),
+            'ip_ingress' => array_replace($machine->ip_ingress, ['port' => '20000-20002']),
         ]);
         $moved = ['node_id' => $node->id, 'revision' => 2, 'machine_id' => $second->id, 'group_ids' => [$otherGroup->id]];
         $this->putJson($url, $moved)->assertOk()->assertJsonPath('data.node_id', $node->id);
@@ -160,8 +159,7 @@ class SharedIpProcurementTest extends TestCase
         $other->save();
         $machine = ServerMachine::create([
             'name' => 'Entry server', 'token' => Str::random(32), 'is_active' => true,
-            'ip_ingress' => ['type' => 'trojan', 'host' => 'entry.example.test', 'port' => '18520-18521',
-                'server_port' => 18520, 'rate' => 1],
+            'ip_ingress' => ['type' => 'trojan', 'host' => 'entry.example.test', 'port' => '18520-18521', 'rate' => 1],
         ]);
         $resource = (string) Str::uuid();
         $endpoint = Crypt::encryptString(json_encode(['host' => '192.0.2.20', 'port' => 1080, 'username' => 'fixture', 'password' => 'fixture']));
@@ -173,6 +171,7 @@ class SharedIpProcurementTest extends TestCase
         $payload = ['email' => 'OWNER@example.test', 'machine_id' => $machine->id];
         $response = $this->postJson($url, $payload)->assertOk();
         $node = Server::findOrFail($response->json('data.node_id'));
+        $this->assertSame((int) $node->port, (int) $node->server_port);
         $this->postJson($url, ['email' => $other->email, 'machine_id' => $machine->id])->assertStatus(409);
         $this->assertDatabaseHas('ip_subscription_grants', ['resource_id' => $resource, 'user_id' => $owner->id, 'order_id' => null]);
         $this->assertDatabaseCount('ip_subscription_grants', 1);
@@ -196,26 +195,30 @@ class SharedIpProcurementTest extends TestCase
         $this->assertDatabaseMissing('v2_server', ['id' => $node->id]);
     }
 
-    public function test_existing_ingress_moves_to_its_machine(): void
+    public function test_existing_ingress_moves_to_its_machine_and_allocates_a_single_port(): void
     {
         $migration = require base_path('plugins/IpExits/database/migrations/2026_12_16_000002_bind_ip_port_pools_to_machines.php');
         $migration->down();
         $machine = ServerMachine::create(['name' => 'Entry server', 'token' => Str::random(32), 'is_active' => true]);
         $legacy = Server::create(['name' => 'Old entry', 'host' => 'entry.example.test', 'type' => 'trojan',
-            'port' => '18520-18522', 'server_port' => 19520, 'rate' => 1, 'machine_id' => $machine->id, 'show' => false, 'enabled' => false]);
+            'port' => '18520-18523', 'server_port' => 19520, 'rate' => 1, 'machine_id' => $machine->id, 'show' => false, 'enabled' => false]);
         $existing = Server::create(['name' => 'Published node', 'host' => $legacy->host, 'type' => 'trojan',
             'port' => '18520', 'server_port' => 19520, 'rate' => 1, 'machine_id' => $machine->id, 'show' => true, 'enabled' => true]);
         $policyId = DB::table('ip_fulfillment_policies')->insertGetId(['name' => 'Migrated policy', 'server_id' => $legacy->id]);
         $migration->up();
+        (require base_path('plugins/IpExits/database/migrations/2026_12_16_000003_remove_ingress_listen_offset.php'))->up();
 
         $this->assertDatabaseHas('ip_fulfillment_policies', ['id' => $policyId, 'machine_id' => $machine->id]);
-        $this->assertSame('18520-18522', $machine->refresh()->ip_ingress['port']);
-        $this->assertSame(19520, (int) $machine->ip_ingress['server_port']);
+        $this->assertSame('18520-18523', $machine->refresh()->ip_ingress['port']);
+        $this->assertArrayNotHasKey('server_port', $machine->ip_ingress);
         $this->assertSame('18520', (string) $existing->refresh()->port);
+        $this->assertSame(19520, (int) $existing->server_port);
         $this->assertContains('yboard-retired-ingress-template', $legacy->refresh()->tags);
         DB::table('ip_fulfillment_jobs')->insert(['id' => (string) Str::uuid(), 'user_id' => 1, 'plan_id' => 1,
             'order_id' => 100, 'status' => 'pending', 'ingress_host' => $legacy->host, 'ingress_machine_id' => $machine->id,
             'ingress_port' => 18521, 'ingress_server_port' => 19521]);
+        Server::create(['name' => 'Existing listener', 'host' => $legacy->host, 'type' => 'trojan',
+            'port' => '18600', 'server_port' => 18522, 'rate' => 1, 'machine_id' => $machine->id, 'show' => true, 'enabled' => true]);
 
         $group = ServerGroup::forceCreate(['name' => 'Shared']);
         $resource = (string) Str::uuid();
@@ -223,8 +226,8 @@ class SharedIpProcurementTest extends TestCase
         DB::table('ip_resources')->insert(['id' => $resource, 'status' => 'available', 'public_ip' => '192.0.2.22',
             'expires_at' => now()->addDay(), 'meta' => json_encode(['endpoint' => $endpoint])]);
         $allocated = Server::findOrFail(app(FulfillmentService::class)->shareInventory($resource, $machine->id, $group->id));
-        $this->assertSame('18522', (string) $allocated->port);
-        $this->assertSame(19522, (int) $allocated->server_port);
+        $this->assertSame('18523', (string) $allocated->port);
+        $this->assertSame(18523, (int) $allocated->server_port);
         $this->assertSame($machine->id, $allocated->machine_id);
     }
 
@@ -236,13 +239,13 @@ class SharedIpProcurementTest extends TestCase
         $config = ['host' => 'entry.example.test', 'port_start' => 20000, 'port_end' => 20100];
 
         $this->putJson("/api/v1/ip-exits/machines/{$first->id}/ingress", $config)->assertOk();
-        $this->assertSame(20000, $first->refresh()->ip_ingress['server_port']);
+        $this->assertArrayNotHasKey('server_port', $first->refresh()->ip_ingress);
         $this->putJson("/api/v1/ip-exits/machines/{$second->id}/ingress", $config)->assertUnprocessable();
         $this->assertNull($second->refresh()->ip_ingress);
         $this->putJson("/api/v1/ip-exits/machines/{$second->id}/ingress", array_replace($config, [
-            'port_start' => 20101, 'port_end' => 20200, 'listen_start' => 20500,
+            'port_start' => 20101, 'port_end' => 20200,
         ]))->assertOk();
-        $this->assertSame(20500, $second->refresh()->ip_ingress['server_port']);
+        $this->assertSame('20101-20200', $second->refresh()->ip_ingress['port']);
     }
 
     #[DataProvider('purchaseFailures')]
