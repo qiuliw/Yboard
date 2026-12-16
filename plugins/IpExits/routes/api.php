@@ -17,6 +17,7 @@ Route::prefix('api/v1/ip-exits')->middleware(['admin', 'log'])->group(function (
     Route::put('/providers', [ProcurementController::class, 'saveProvider']);
     Route::post('/providers/{providerId}/sync', [ProcurementController::class, 'syncProvider']);
     Route::post('/inventory/purchase', [ProcurementController::class, 'purchaseInventory']);
+    Route::post('/inventory/{resourceId}/assign-user', [ProcurementController::class, 'assignInventoryToUser'])->whereUuid('resourceId');
     Route::post('/inventory/{resourceId}/share', [ProcurementController::class, 'shareInventory'])->whereUuid('resourceId');
     Route::put('/inventory/{resourceId}/share', [ProcurementController::class, 'updateSharedInventory'])->whereUuid('resourceId');
     Route::delete('/inventory/{resourceId}/share', [ProcurementController::class, 'removeSharedInventory'])->whereUuid('resourceId');

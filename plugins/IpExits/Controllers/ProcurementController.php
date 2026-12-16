@@ -3,6 +3,7 @@
 namespace Plugin\IpExits\Controllers;
 
 use App\Http\Controllers\Controller;
+use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -89,6 +90,26 @@ class ProcurementController extends Controller
         ]);
         try {
             $nodeId = app(FulfillmentService::class)->shareInventory($resourceId, $data['template_id'], $data['group_ids'] ?? $data['group_id']);
+        } catch (\RuntimeException $e) {
+            return $this->fail([409, $e->getMessage()]);
+        }
+
+        return $this->success(['node_id' => $nodeId]);
+    }
+
+    public function assignInventoryToUser(Request $request, string $resourceId)
+    {
+        $data = $request->validate([
+            'email' => 'required|email|max:254',
+            'template_id' => 'required|integer|min:1',
+        ]);
+        $userId = User::where('email', User::normalizeEmail($data['email']))->value('id');
+        if (!$userId) {
+            return $this->fail([404, '未找到该用户']);
+        }
+
+        try {
+            $nodeId = app(FulfillmentService::class)->assignInventoryToUser($resourceId, $userId, $data['template_id']);
         } catch (\RuntimeException $e) {
             return $this->fail([409, $e->getMessage()]);
         }

@@ -8,6 +8,7 @@ use App\Models\Plan;
 use App\Models\Server;
 use App\Models\ServerGroup;
 use App\Models\ServerMachine;
+use App\Models\User;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
@@ -232,13 +233,7 @@ class FulfillmentService
     public function shareInventory(string $resourceId, int $templateId, int|array $groupIds): int
     {
         return DB::transaction(function () use ($resourceId, $templateId, $groupIds) {
-            $resource = DB::table('ip_resources')->where('id', $resourceId)->lockForUpdate()->first();
-            if (!$resource || $resource->status !== 'available' || $resource->user_id || $resource->purchase_request_id
-                || !$resource->expires_at || Carbon::parse($resource->expires_at)->isPast()
-                || DB::table('ip_exit_links')->where('resource_id', $resourceId)->exists()) {
-                throw new \RuntimeException('出口已分配、已到期或不可用');
-            }
-
+            $resource = $this->availableInventory($resourceId);
             $groups = $this->sharedGroups((array) $groupIds);
             $node = $this->newSharedNode($resource, $templateId);
             $node->forceFill(['show' => true, 'enabled' => true, 'group_ids' => $groups])->save();
@@ -250,6 +245,35 @@ class FulfillmentService
 
             return $node->id;
         }, 3);
+    }
+
+    public function assignInventoryToUser(string $resourceId, int $userId, int $templateId): int
+    {
+        return DB::transaction(function () use ($resourceId, $userId, $templateId) {
+            $resource = $this->availableInventory($resourceId);
+            $user = User::whereKey($userId)->lockForUpdate()->firstOrFail();
+            if (!$user->isAvailable()) {
+                throw new \RuntimeException('该账号当前没有可用套餐');
+            }
+
+            [$template, $ports] = $this->inventoryIngress($templateId);
+            $node = $this->exitNode($template, $resource, $ports, '独享 IP', 'yboard-exclusive');
+            $this->bindExclusive($resource, $node, $user, $user->plan_id);
+
+            return $node->id;
+        }, 3);
+    }
+
+    private function availableInventory(string $resourceId): object
+    {
+        $resource = DB::table('ip_resources')->where('id', $resourceId)->lockForUpdate()->first();
+        if (!$resource || $resource->status !== 'available' || $resource->user_id || $resource->purchase_request_id
+            || !$resource->expires_at || Carbon::parse($resource->expires_at)->isPast()
+            || DB::table('ip_exit_links')->where('resource_id', $resourceId)->exists()) {
+            throw new \RuntimeException('出口已分配、已到期或不可用');
+        }
+
+        return $resource;
     }
 
     public function updateSharedInventory(string $resourceId, int $nodeId, int $revision, ?int $templateId, array $groupIds): int
@@ -334,29 +358,29 @@ class FulfillmentService
         return $ids;
     }
 
-    public function sharedEntry(int $templateId): Server
+    private function inventoryIngress(int $templateId): array
     {
         $template = Server::whereKey($templateId)->lockForUpdate()->first();
         if (!$template || $template->enabled || !$template->machine_id
             || DB::table('ip_exit_links')->where('node_id', $templateId)->exists()) {
             throw new \RuntimeException('请选择已绑定服务器的停用入口节点');
         }
-        if (!$this->lockMachine($template)?->is_active || !$this->portPool($template)) {
+        $pool = $this->portPool($template);
+        if (!$this->lockMachine($template)?->is_active || !$pool) {
             throw new \RuntimeException('请检查入口节点的服务器状态和端口范围');
         }
-
-        return $template;
-    }
-
-    private function newSharedNode(object $resource, int $templateId): Server
-    {
-        $template = $this->sharedEntry($templateId);
         $this->releaseFailedPorts($template);
-        $ports = $this->freePorts($this->portPool($template), ...$this->usedPorts($template));
+        $ports = $this->freePorts($pool, ...$this->usedPorts($template));
         if (!$ports) {
             throw new \RuntimeException('入口节点没有可用端口');
         }
 
+        return [$template, $ports];
+    }
+
+    private function newSharedNode(object $resource, int $templateId): Server
+    {
+        [$template, $ports] = $this->inventoryIngress($templateId);
         $country = PlanFulfillmentSettings::COUNTRY_NAMES[$resource->country] ?? $resource->country;
 
         return $this->exitNode($template, $resource, $ports, $country ? "$country · 共享 IP" : '共享 IP', 'yboard-shared');
@@ -400,6 +424,18 @@ class FulfillmentService
     {
         $order = $this->paidOrder($job);
         $user = $order->user()->firstOrFail();
+        $this->bindExclusive($resource, $node, $user, $job->plan_id, $job->order_id);
+        DB::table('ip_requests')->where('order_id', $job->order_id)
+            ->update(['resource_id' => $resource->id, 'status' => 'active', 'updated_at' => now()]);
+        DB::table('ip_fulfillment_jobs')->where('id', $job->id)->update([
+            'status' => 'completed', 'last_error' => null,
+            'meta' => json_encode(['resource_id' => $resource->id, 'node_id' => $node->id], JSON_THROW_ON_ERROR),
+            'updated_at' => now(),
+        ]);
+    }
+
+    private function bindExclusive(object $resource, Server $node, User $user, int $planId, ?int $orderId = null): void
+    {
         $expiry = Carbon::parse($resource->expires_at);
         if ($user->expired_at) {
             $expiry = $expiry->min(Carbon::createFromTimestamp($user->expired_at));
@@ -415,20 +451,19 @@ class FulfillmentService
             'resource_id' => $resource->id, 'node_id' => $node->id, 'revision' => 1,
             'enabled' => true, 'expires_at' => $expiry, 'created_at' => now(), 'updated_at' => now(),
         ]);
-        DB::table('ip_subscription_grants')->updateOrInsert(['order_id' => $job->order_id], [
-            'id' => (string) Str::uuid(), 'user_id' => $job->user_id, 'plan_id' => $job->plan_id,
+        $grants = DB::table('ip_subscription_grants');
+        $grant = [
+            'id' => (string) Str::uuid(), 'user_id' => $user->id, 'plan_id' => $planId,
             'resource_id' => $resource->id, 'status' => 'active', 'expires_at' => $expiry,
             'created_at' => now(), 'updated_at' => now(),
-        ]);
+        ];
+        if ($orderId === null) {
+            $grants->insert($grant);
+        } else {
+            $grants->updateOrInsert(['order_id' => $orderId], $grant);
+        }
         DB::table('ip_resources')->where('id', $resource->id)
-            ->update(['user_id' => $job->user_id, 'status' => 'bound', 'updated_at' => now()]);
-        DB::table('ip_requests')->where('order_id', $job->order_id)
-            ->update(['resource_id' => $resource->id, 'status' => 'active', 'updated_at' => now()]);
-        DB::table('ip_fulfillment_jobs')->where('id', $job->id)->update([
-            'status' => 'completed', 'last_error' => null,
-            'meta' => json_encode(['resource_id' => $resource->id, 'node_id' => $node->id], JSON_THROW_ON_ERROR),
-            'updated_at' => now(),
-        ]);
+            ->update(['user_id' => $user->id, 'status' => 'bound', 'updated_at' => now()]);
     }
 
     private function resourceFor(object $job, string $resourceId): object
