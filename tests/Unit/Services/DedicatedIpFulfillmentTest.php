@@ -27,17 +27,17 @@ class DedicatedIpFulfillmentTest extends TestCase
 {
     use RefreshDatabase;
 
-    public static function templateMachineBindings(): array
+    public static function existingPortBindings(): array
     {
         return [
-            'ordinary node' => [false, false],
-            'automatic policy with a machine' => [true, false],
+            'existing node without a machine' => [false, false],
+            'existing node on the same machine' => [true, false],
             'manual policy' => [false, true],
             'successful purchase with unavailable credit lookup' => [false, false, true],
         ];
     }
 
-    #[DataProvider('templateMachineBindings')]
+    #[DataProvider('existingPortBindings')]
     public function test_payment_purchase_assignment_and_expiration_share_one_authorization(
         bool $hasMachine,
         bool $manual,
@@ -73,19 +73,20 @@ class DedicatedIpFulfillmentTest extends TestCase
             'prices' => [Plan::PERIOD_MONTHLY => 10],
         ]);
 
-        $machine = $hasMachine ? ServerMachine::create(['name' => 'Test machine', 'token' => Str::random(32), 'is_active' => true]) : null;
-        $template = Server::create([
-            'name' => 'Template', 'type' => 'trojan', 'host' => 'entrance.example.com',
-            'port' => '18510-18519', 'server_port' => 19410, 'rate' => 1, 'machine_id' => $machine?->id,
-            'show' => false, 'enabled' => false, 'tags' => ['test-template'],
-            'custom_routes' => [
-                ['type' => 'field', 'domain' => ['domain:example.net'], 'outboundTag' => 'direct'],
-                ['type' => 'field', 'network' => 'tcp,udp', 'outboundTag' => 'direct'],
+        $machine = ServerMachine::create([
+            'name' => 'Test machine', 'token' => Str::random(32), 'is_active' => true,
+            'ip_ingress' => [
+                'type' => 'trojan', 'host' => 'entrance.example.com',
+                'port' => '18510-18519', 'server_port' => 19410, 'rate' => 1, 'tags' => ['test-template'],
+                'custom_routes' => [
+                    ['type' => 'field', 'domain' => ['domain:example.net'], 'outboundTag' => 'direct'],
+                    ['type' => 'field', 'network' => 'tcp,udp', 'outboundTag' => 'direct'],
+                ],
             ],
         ]);
         Server::create([
-            'name' => 'Existing node', 'type' => 'trojan', 'host' => $template->host,
-            'port' => '18510', 'server_port' => 19410, 'rate' => 1, 'machine_id' => $machine?->id,
+            'name' => 'Existing node', 'type' => 'trojan', 'host' => $machine->ip_ingress['host'],
+            'port' => '18510', 'server_port' => 19410, 'rate' => 1, 'machine_id' => $hasMachine ? $machine->id : null,
             'show' => false, 'enabled' => true,
         ]);
         $providerId = (string) Str::uuid();
@@ -93,7 +94,7 @@ class DedicatedIpFulfillmentTest extends TestCase
         DB::table('ip_providers')->insert(['id' => $providerId, 'name' => 'Fixture', 'user_id' => 'fixture', 'token' => 'fixture']);
         DB::table('ip_providers')->insert(['id' => $otherProviderId, 'name' => 'Other', 'user_id' => 'other', 'token' => 'fixture']);
         $policy = FulfillmentPolicy::create([
-            'name' => 'Fixture policy', 'server_id' => $template->id,
+            'name' => 'Fixture policy', 'machine_id' => $machine->id,
             'mode' => $manual ? FulfillmentPolicy::MANUAL : FulfillmentPolicy::AUTOMATIC,
             'provider_id' => $providerId, 'product' => 'broadcast', 'business' => 'policy-use',
             'country' => 'US', 'city' => 'Seattle', 'days' => 12,
@@ -179,8 +180,8 @@ class DedicatedIpFulfillmentTest extends TestCase
         $this->assertDatabaseHas('ip_fulfillment_jobs', ['order_id' => $order->id, 'status' => 'completed']);
         $owned = Server::findOrFail(DB::table('ip_exit_links')->value('node_id'));
         $this->assertEquals([], $owned->group_ids);
-        $this->assertSame($template->host, $owned->host);
-        $this->assertSame($template->machine_id, $owned->machine_id);
+        $this->assertSame($machine->ip_ingress['host'], $owned->host);
+        $this->assertSame($machine->id, $owned->machine_id);
         $this->assertSame('18511', (string) $owned->port);
         $this->assertSame(19411, (int) $owned->server_port);
         $this->assertContains('test-template', $owned->tags);

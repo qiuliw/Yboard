@@ -83,13 +83,13 @@ class ProcurementController extends Controller
     public function shareInventory(Request $request, string $resourceId)
     {
         $data = $request->validate([
-            'template_id' => 'required|integer|min:1',
+            'machine_id' => 'required|integer|min:1',
             'group_id' => 'required_without:group_ids|integer|min:1',
             'group_ids' => 'required_without:group_id|array|min:1|max:50',
             'group_ids.*' => 'required|integer|min:1|distinct',
         ]);
         try {
-            $nodeId = app(FulfillmentService::class)->shareInventory($resourceId, $data['template_id'], $data['group_ids'] ?? $data['group_id']);
+            $nodeId = app(FulfillmentService::class)->shareInventory($resourceId, $data['machine_id'], $data['group_ids'] ?? $data['group_id']);
         } catch (\RuntimeException $e) {
             return $this->fail([409, $e->getMessage()]);
         }
@@ -101,7 +101,7 @@ class ProcurementController extends Controller
     {
         $data = $request->validate([
             'email' => 'required|email|max:254',
-            'template_id' => 'required|integer|min:1',
+            'machine_id' => 'required|integer|min:1',
         ]);
         $userId = User::where('email', User::normalizeEmail($data['email']))->value('id');
         if (!$userId) {
@@ -109,7 +109,7 @@ class ProcurementController extends Controller
         }
 
         try {
-            $nodeId = app(FulfillmentService::class)->assignInventoryToUser($resourceId, $userId, $data['template_id']);
+            $nodeId = app(FulfillmentService::class)->assignInventoryToUser($resourceId, $userId, $data['machine_id']);
         } catch (\RuntimeException $e) {
             return $this->fail([409, $e->getMessage()]);
         }
@@ -122,13 +122,13 @@ class ProcurementController extends Controller
         $data = $request->validate([
             'node_id' => 'required|integer|min:1',
             'revision' => 'required|integer|min:0',
-            'template_id' => 'nullable|integer|min:1',
+            'machine_id' => 'nullable|integer|min:1',
             'group_ids' => 'required|array|min:1|max:50',
             'group_ids.*' => 'required|integer|min:1|distinct',
         ]);
         try {
             $nodeId = app(FulfillmentService::class)->updateSharedInventory($resourceId, $data['node_id'],
-                $data['revision'], $data['template_id'] ?? null, $data['group_ids']);
+                $data['revision'], $data['machine_id'] ?? null, $data['group_ids']);
         } catch (\RuntimeException $e) {
             return $this->fail([409, $e->getMessage()]);
         }

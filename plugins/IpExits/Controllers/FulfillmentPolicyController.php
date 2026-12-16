@@ -21,8 +21,8 @@ class FulfillmentPolicyController extends Controller
         $data = $request->validate([
             'id' => ['nullable', 'integer'],
             'name' => ['required', 'string', 'max:128'],
-            'server_id' => ['required', 'integer', Rule::exists('v2_server', 'id')->where(
-                fn ($query) => $query->whereNotIn('id', DB::table('ip_exit_links')->select('node_id'))
+            'machine_id' => ['required', 'integer', Rule::exists('v2_server_machine', 'id')->where(
+                fn ($query) => $query->whereNotNull('ip_ingress')
             )],
             'mode' => ['required', Rule::in([FulfillmentPolicy::MANUAL, FulfillmentPolicy::AUTOMATIC])],
             'provider_id' => ['required', 'string', 'max:36', Rule::exists('ip_providers', 'id')->where(
@@ -34,7 +34,7 @@ class FulfillmentPolicyController extends Controller
             'product' => ['required', Rule::in(['native', 'broadcast'])],
             'business' => ['required', 'string', 'max:128'],
         ], [
-            'server_id.exists' => '请选择节点管理里的入口节点',
+            'machine_id.exists' => '请选择已配置端口池的接入服务器',
             'provider_id.exists' => '请选择已启用的供应商',
         ]);
         $data['country'] = isset($data['country']) ? strtoupper($data['country']) : null;
