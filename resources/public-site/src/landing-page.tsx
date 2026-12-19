@@ -356,7 +356,7 @@ export default function LandingPage({ locale }: { locale: SiteLocale }) {
                     <IconX aria-hidden='true' />
                   </button>
                 </form>
-                <img src={wechatSupportUrl} alt={help.wechatQr} width={1074} height={1455} loading='lazy' />
+                <img src={wechatSupportUrl} alt={help.wechatQr} width={1260} height={2696} loading='lazy' />
               </dialog>
             </div>
           </section>
