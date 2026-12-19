@@ -2,11 +2,14 @@
 
 namespace Tests\Unit\Console;
 
+use App\Models\Plan;
 use App\Models\Server;
 use App\Models\User;
+use App\Support\Setting;
 use App\Utils\Helper;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Redis;
 use Tests\TestCase;
 
 class CheckExpiredCommandTest extends TestCase
@@ -17,6 +20,9 @@ class CheckExpiredCommandTest extends TestCase
     {
         parent::setUp();
 
+        config(['cache.stores.redis' => ['driver' => 'array']]);
+        Cache::forgetDriver('redis');
+        $this->app->forgetInstance(Setting::class);
         Cache::flush();
         admin_setting([
             'expiry_remove_enable' => 1,
@@ -30,6 +36,18 @@ class CheckExpiredCommandTest extends TestCase
         $server = $this->createServer();
 
         Cache::put("node_ws_alive:{$server->id}", true);
+
+        Redis::shouldReceive('publish')
+            ->once()
+            ->with('node:push', \Mockery::on(function (string $json) use ($server, $user): bool {
+                $message = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
+                return $message === [
+                    'node_id' => $server->id,
+                    'event' => 'sync.user.delta',
+                    'data' => ['action' => 'remove', 'users' => [['id' => $user->id]]],
+                ];
+            }))
+            ->andReturn(1);
 
         $this->artisan('check:expired')
             ->expectsOutputToContain('1 notified')
@@ -51,6 +69,48 @@ class CheckExpiredCommandTest extends TestCase
 
         $this->assertFalse(Cache::has($this->notifiedKey($active)));
         $this->assertFalse(Cache::has($this->notifiedKey($withoutGroup)));
+    }
+
+    public function test_it_retries_when_no_worker_receives_the_removal(): void
+    {
+        $user = $this->createUser(time() - 3600, 2);
+        $server = $this->createServer();
+        Cache::put("node_ws_alive:{$server->id}", true);
+        Redis::shouldReceive('publish')->twice()->andReturn(0, 1);
+
+        $this->artisan('check:expired')->expectsOutputToContain('retry later')->assertExitCode(0);
+        $this->assertFalse(Cache::has($this->notifiedKey($user)));
+
+        $this->artisan('check:expired')->expectsOutputToContain('1 notified')->assertExitCode(0);
+        $this->assertTrue(Cache::has($this->notifiedKey($user)));
+    }
+
+    public function test_it_restores_a_user_who_renews_during_removal(): void
+    {
+        $user = $this->createUser(time() - 3600, 2);
+        $plan = Plan::create(['name' => 'Monthly', 'group_id' => 2, 'transfer_enable' => 1]);
+        $user->update(['plan_id' => $plan->id]);
+        $server = $this->createServer();
+        Cache::put("node_ws_alive:{$server->id}", true);
+
+        $deltaActions = [];
+        Redis::shouldReceive('publish')->twice()->andReturnUsing(
+            function (string $channel, string $json) use ($user, &$deltaActions): int {
+                $this->assertSame('node:push', $channel);
+                $event = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
+                $this->assertSame($user->id, $event['data']['users'][0]['id']);
+                $action = $event['data']['action'];
+                $deltaActions[] = $action;
+                if ($action === 'remove') {
+                    User::whereKey($user->id)->update(['expired_at' => time() + 3600]);
+                }
+
+                return 1;
+            }
+        );
+
+        $this->artisan('check:expired')->assertExitCode(0);
+        $this->assertSame(['remove', 'add'], $deltaActions);
     }
 
     private function createUser(int $expiredAt, ?int $groupId): User

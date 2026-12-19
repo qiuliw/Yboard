@@ -88,14 +88,32 @@ class CheckExpired extends Command
                 ->values()
                 ->all();
 
+            $sentToAllNodes = true;
             foreach ($onlineServers as $server) {
+                $sentToNode = true;
                 foreach (array_chunk($payloadUsers, self::BATCH_SIZE) as $chunk) {
-                    NodeSyncService::push($server->id, 'sync.user.delta', [
+                    if (!NodeSyncService::push($server->id, 'sync.user.delta', [
                         'action' => 'remove',
                         'users' => $chunk,
-                    ]);
+                    ])) {
+                        $sentToNode = false;
+                    }
                 }
-                $notifiedNodes++;
+                $sentToAllNodes = $sentToAllNodes && $sentToNode;
+                $notifiedNodes += (int) $sentToNode;
+            }
+
+            // A renewal may have been processed while the removal was being sent.
+            $renewed = User::whereIn('id', $pending->pluck('id'))
+                ->where(fn ($query) => $query->whereNull('expired_at')->orWhere('expired_at', '>', time()))
+                ->get();
+            foreach ($renewed as $user) {
+                NodeSyncService::notifyUserChanged($user);
+            }
+
+            if (!$sentToAllNodes) {
+                $this->warn("group {$groupId}: expiry removal could not be sent to every online node; retry later.");
+                continue;
             }
 
             foreach ($pending as $user) {
@@ -113,7 +131,9 @@ class CheckExpired extends Command
                 $dryRun ? ' (dry-run)' : ''
             );
             $this->info($message);
-            Log::info($message);
+            if ($notifiedUsers > 0 && !$dryRun) {
+                Log::info($message);
+            }
         }
 
         return self::SUCCESS;
