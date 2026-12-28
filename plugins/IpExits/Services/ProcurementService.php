@@ -12,42 +12,71 @@ use Plugin\IpExits\Models\FulfillmentPolicy;
 
 class ProcurementService
 {
+    public const MAX_RENTAL_DAYS = 366;
     public const PROVIDER_TYPES = ['wanzihk' => 'Wanzihk'];
 
     public static function settingsFor(object $request, ?FulfillmentPolicy $policy): array
     {
         $hasOtherCountry = $request->country && strcasecmp($request->country, (string) $policy?->country) !== 0;
-        return [
-            'provider_id' => $request->provider_id ?? $policy?->provider_id,
-            'product' => $request->product ?? $policy?->product,
-            'business' => $request->business ?? $policy?->business,
-            'country' => $request->city ? $request->country : ($request->country ?? $policy?->country),
-            'city' => $request->city ?? ($hasOtherCountry ? null : $policy?->city),
-            'days' => $request->days ?? $policy?->days,
+        $snapshot = !empty($request->fulfillment_mode);
+        $settings = [
+            'provider_id' => $request->provider_id ?? ($snapshot ? null : $policy?->provider_id),
+            'product' => $request->product ?? ($snapshot ? null : $policy?->product),
+            'business' => $request->business ?? ($snapshot ? null : $policy?->business),
+            'country' => $request->country ?? ($snapshot ? null : $policy?->country),
+            'city' => $request->city ?? ($snapshot || $hasOtherCountry ? null : $policy?->city),
+            'days' => $request->days ?? ($snapshot ? null : $policy?->days),
         ];
+        if ($settings['days'] && !empty($request->required_until)) {
+            $seconds = Carbon::parse($request->required_until)->timestamp - time();
+            $settings['days'] = max((int) $settings['days'], (int) ceil($seconds / 86400));
+        }
+
+        return $settings;
     }
 
-    public function begin(string $requestId): string
+    public function latestAttempt(string $requestId): ?object
     {
-        [$job, $purchase, $provider] = DB::transaction(function () use ($requestId) {
+        return DB::table('ip_jobs')->where('request_id', $requestId)
+            ->orderByDesc('attempt')->latest('created_at')->orderByDesc('id')->first();
+    }
+
+    public function canRetry(object $attempt): bool
+    {
+        return in_array($attempt->status, ['failed', 'unknown'], true)
+            && (json_decode($attempt->result ?? '{}', true)['vendor_code'] ?? null) === WanzihkRequestException::INSUFFICIENT_CREDIT;
+    }
+
+    public function begin(string $requestId, ?string $retryAttemptId = null): ?string
+    {
+        [$job, $purchase, $provider] = DB::transaction(function () use ($requestId, $retryAttemptId) {
             $request = $this->paidRequest($requestId);
-            $previous = DB::table('ip_jobs')->where('request_id', $requestId)->orderByDesc('created_at')->first();
+            $previous = $this->latestAttempt($requestId);
             if ($previous) {
                 if ($previous->status === 'succeeded' && $request->resource_id) {
                     return [$previous->id, null, null];
                 }
-                if ($previous->status === 'failed') {
-                    throw new \RuntimeException('供应商采购失败，请查看失败记录');
+                if ($previous->status === 'running' && Carbon::parse($previous->updated_at)->gt(now()->subMinutes(2))) {
+                    return [null, null, null];
                 }
-
-                throw new \RuntimeException('原采购结果需核对，请关联已购资源后继续');
+                $meta = DB::table('ip_fulfillment_jobs')->where('order_id', $request->order_id)->value('meta');
+                $authorized = $retryAttemptId ?? (json_decode($meta ?? '{}', true)['purchase_retry_id'] ?? null);
+                if (!$this->canRetry($previous)) {
+                    throw new \RuntimeException('原采购结果需核对，请关联已购资源后继续');
+                }
+                if ($authorized !== $previous->id) {
+                    throw new \RuntimeException('供应商已明确拒绝采购，请处理额度后重试');
+                }
             }
 
+            if ($request->resource_id || $request->renewal_resource_id) {
+                throw new \RuntimeException('该订单已有指定出口，无需再次采购');
+            }
             $policy = $request->policy_id ? FulfillmentPolicy::find($request->policy_id) : null;
-            if (!$policy) {
+            if (!$policy && !$request->fulfillment_mode) {
                 throw new \RuntimeException('订单未关联履约策略');
             }
-            if (($request->source ?? $policy->source) === FulfillmentPolicy::RANDOM_INVENTORY) {
+            if (($request->source ?? $policy?->source) === FulfillmentPolicy::RANDOM_INVENTORY) {
                 throw new \RuntimeException('该履约策略使用库存随机分配。');
             }
             $purchase = self::settingsFor($request, $policy);
@@ -55,15 +84,19 @@ class ProcurementService
                 || trim((string) $purchase['business']) === '' || trim((string) $purchase['city']) === '' || !$purchase['days']) {
                 throw new \RuntimeException('请在履约策略中配置供应商、采购产品、城市和租期');
             }
+            if ($purchase['days'] > self::MAX_RENTAL_DAYS) {
+                throw new \RuntimeException('本单所需租期超出采购渠道配置范围，请人工核对');
+            }
             $provider = $this->provider($purchase['provider_id'], lock: true);
 
             $job = (string) Str::uuid();
             DB::table('ip_jobs')->insert([
                 'id' => $job,
                 'request_id' => $requestId,
-                'purchase_key' => $requestId,
+                'purchase_key' => $previous ? $job : $requestId,
+                'attempt' => $previous ? (int) $previous->attempt + 1 : 1,
                 'provider_id' => $provider->id,
-                'operation' => json_encode(['product' => $purchase['product'], 'business' => $purchase['business']], JSON_THROW_ON_ERROR),
+                'operation' => json_encode($purchase, JSON_THROW_ON_ERROR),
                 'status' => 'running',
                 'created_at' => now(),
                 'updated_at' => now(),
@@ -83,6 +116,9 @@ class ProcurementService
         $this->performPurchase($job, $purchase, $provider, function (array $node) use ($requestId, $providerId, $job) {
             DB::transaction(function () use ($requestId, $providerId, $node, $job) {
                 $request = $this->paidRequest($requestId);
+                if ($request->resource_id || !DB::table('ip_jobs')->where('id', $job)->where('status', 'running')->exists()) {
+                    throw new \RuntimeException('采购任务已处理，请核对供应商记录');
+                }
                 $this->provider($providerId, lock: true);
                 $this->assertLocation($request, $node['country'], $node['city']);
                 $id = $this->storeResource($providerId, $node, $requestId);
@@ -210,7 +246,7 @@ class ProcurementService
     {
         DB::transaction(function () use ($requestId, $resourceId) {
             $request = $this->paidRequest($requestId);
-            $job = DB::table('ip_jobs')->where('request_id', $requestId)->lockForUpdate()->orderByDesc('created_at')->first();
+            $job = $this->latestAttempt($requestId);
             if (!$job || ($job->status !== 'unknown'
                 && !($job->status === 'running' && Carbon::parse($job->updated_at)->lt(now()->subMinutes(2))))) {
                 throw new \RuntimeException('当前订单没有待核对的采购任务');
@@ -286,7 +322,7 @@ class ProcurementService
             throw new \RuntimeException('供应商出口的地址、凭据或有效期不完整');
         }
 
-        $expiresAt = Carbon::createFromTimestamp($expires)->utc();
+        $expiresAt = Carbon::createFromTimestamp($expires, config('app.timezone'));
 
         return [
             'external_id' => (string) $externalId,
@@ -312,6 +348,10 @@ class ProcurementService
                 throw new \RuntimeException('该出口已分配或保留给其他订单');
             }
 
+            if ($existing->public_ip === $node['public_ip']) {
+                $this->refreshLease($existing, $node['expires_at']);
+            }
+
             return $existing->id;
         }
 
@@ -326,6 +366,29 @@ class ProcurementService
         ]);
 
         return $id;
+    }
+
+    private function refreshLease(object $resource, Carbon $expiresAt): void
+    {
+        DB::table('ip_resources')->where('id', $resource->id)->update(['expires_at' => $expiresAt, 'updated_at' => now()]);
+
+        $link = DB::table('ip_exit_links')->where('resource_id', $resource->id)->where('enabled', true)->lockForUpdate()->first();
+        if (!$link) {
+            return;
+        }
+
+        $until = $expiresAt;
+        if ($resource->status === 'bound') {
+            $paidUntil = DB::table('ip_subscription_grants')->where('resource_id', $resource->id)
+                ->where('status', 'active')->max('expires_at');
+            if ($paidUntil) {
+                $until = $expiresAt->min(Carbon::parse($paidUntil));
+            }
+        }
+        if ($link->expires_at !== $until->toDateTimeString()) {
+            DB::table('ip_exit_links')->where('resource_id', $resource->id)
+                ->update(['expires_at' => $until, 'revision' => $link->revision + 1, 'updated_at' => now()]);
+        }
     }
 
     private function completePurchase(string $requestId, string $job, string $resource): void

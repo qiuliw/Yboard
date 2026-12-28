@@ -53,6 +53,7 @@
     const element = react.createElement;
     const policyId = form.watch(policyField);
     const policy = policies?.find(item => Number(item.id) === Number(policyId));
+    const usesInventory = policy?.source === 'random_inventory';
     const basePrices = form.watch('prices') ?? {};
     const enabledPeriods = Object.entries(pricePeriods).filter(([period]) => basePrices[period] != null && basePrices[period] !== '');
     return element(react.Fragment, null, element(ui.Field, {
@@ -97,7 +98,7 @@
               maxLength: 2, value: country.code, onChange: event => update(index, 'code', event.target.value.toUpperCase())}),
             element('input', {className: inputClass, 'aria-label': `第 ${index + 1} 项显示名称`, placeholder: '显示名称（可选）',
               maxLength: 64, value: country.name ?? '', onChange: event => update(index, 'name', event.target.value)}),
-            element('input', {className: inputClass + ' col-start-1 col-span-2 md:col-auto', 'aria-label': `第 ${index + 1} 项采购城市`,
+            usesInventory ? null : element('input', {className: inputClass + ' col-start-1 col-span-2 md:col-auto', 'aria-label': `第 ${index + 1} 项采购城市`,
               placeholder: policy?.mode === 'automatic' ? '供应商城市（必填）' : '供应商城市（可选）',
               maxLength: 128, value: country.city ?? '', onChange: event => update(index, 'city', event.target.value)}),
             element(ui.Button, {className: 'col-start-3 row-start-1 md:col-auto md:row-auto', type: 'button', variant: 'ghost', size: 'sm',

@@ -24,7 +24,7 @@
     expired: '已到期',
     pending: '待处理',
     running: '采购中',
-    unknown: '失败',
+    unknown: '失败 · 待核对',
     succeeded: '已采购',
     awaiting_resource: '等待资源',
     blocked: '暂缓',
@@ -217,9 +217,10 @@ ${attempt.retried_at} 重试`,
         };
       case 'purchase':
         return {
-          title: '采购落地 IP',
+          title: item.purchase?.retryable ? '重新采购落地 IP' : '采购落地 IP',
           description: `订单 ${requestNumber(item)} · ${item.provider_name} · ${item.purchase_city} · ${item.purchase_days} 天`,
           path: endpoint('/requests', item.id, '/purchase'), method: 'POST', submitLabel: '确认采购', success: '采购完成',
+          payload: () => item.purchase?.retryable ? {retry_attempt_id: item.purchase.id} : undefined,
         };
       case 'purchase-details':
         return {
@@ -229,6 +230,7 @@ ${attempt.retried_at} 重试`,
           failure: purchaseFailureText(item.purchase.failure),
           resultUnconfirmed: item.purchase.status === 'unknown',
           creditSnapshots: item.purchase.channel_metadata?.credit_snapshots,
+          previousAttempts: item.purchase.previous_attempts ?? [],
         };
       case 'inventory-purchase': {
         const providers = options(providerOptions(data));
@@ -403,6 +405,8 @@ ${attempt.retried_at} 重试`,
       h(ui.DialogPanel, {title: dialog.title, description: dialog.description, showFooter: false},
         dialog.failure ? h('p', {className: 'text-sm text-destructive'}, dialog.failure) : null,
         dialog.resultUnconfirmed ? h('p', {className: 'text-sm text-muted-foreground'}, '上游扣款和采购结果尚未确认。') : null,
+        ...dialog.previousAttempts.map(attempt => h('p', {className: 'text-sm text-muted-foreground', key: attempt.attempt + '-' + attempt.created_at},
+          [attempt.created_at, states[attempt.status] ?? attempt.status, purchaseFailureText(attempt.failure)].filter(Boolean).join(' · '))),
         dialog.creditSnapshots ? h('h3', {className: 'text-sm font-medium'}, '渠道附加信息') : null,
         h('div', {className: 'grid gap-4 sm:grid-cols-2'},
           [['before', '采购前'], ['after', '采购后']].map(([phase, title]) => {
@@ -568,19 +572,20 @@ ${attempt.retried_at} 重试`,
             cell('订单 / 采购', requestNumber, item => [requestNumber(item), item.id].join(' ')),
             cell('用户', item => item.user_id),
             cell('履约策略', item => item.policy_name),
-            cell('出口来源', item => item.source === 'random_inventory' ? sources.random_inventory : item.provider_name ?? '待配置'),
+            cell('出口来源', item => item.renewal_resource_id ? '原 IP 续费'
+              : (item.source === 'random_inventory' ? sources.random_inventory : item.provider_name ?? '待配置')),
             cell('地区', item => region({country: item.purchase_country, city: item.purchase_city})),
             cell('状态', showStatus, state),
             cell('采购结果', item => {
               const status = item.purchase && state(item.purchase);
-              return item.purchase?.failure || item.purchase?.channel_metadata?.credit_snapshots
+              return item.purchase?.failure || item.purchase?.channel_metadata?.credit_snapshots || item.purchase?.previous_attempts?.length
                 ? details(status, () => open('purchase-details', item))
                 : status;
             }, item => item.purchase && [state(item.purchase), purchaseFailureText(item.purchase.failure)].join(' ')),
             actions(item => {
-              if (item.inventory_purchase || item.source === 'random_inventory') return null;
-              if (!item.purchase && !item.resource_id && ['paid', 'fulfilling'].includes(item.status)) {
-                return more('采购', () => open('purchase', item), {
+              if (item.inventory_purchase || item.source === 'random_inventory' || item.renewal_resource_id) return null;
+              if ((!item.purchase || item.purchase.retryable) && !item.resource_id && ['paid', 'fulfilling'].includes(item.status)) {
+                return more(item.purchase?.retryable ? '重试采购' : '采购', () => open('purchase', item), {
                   opensDialog: true, disabled: !item.can_purchase,
                   reason: item.can_purchase ? undefined : '请在履约策略中补齐采购设置',
                 });
@@ -652,8 +657,10 @@ ${attempt.retried_at} 重试`,
               if (['failed', 'awaiting_resource', 'blocked'].includes(item.status)) {
                 return more('重试履约', () => run(endpoint('/fulfillment/jobs', item.id, '/retry'), 'POST', undefined, '任务已重新排队'));
               }
-              if (item.status === 'pending' && (item.resource_id || item.source === 'random_inventory')) {
-                return more('开通独享 IP', () => run(endpoint('/fulfillment/jobs', item.id, '/provision'), 'POST', undefined, '独享 IP 已开通'));
+              if (item.status === 'pending' && (item.resource_id || item.renewal_resource_id || item.source === 'random_inventory')) {
+                const label = item.renewal_resource_id ? '续期原 IP' : '开通独享 IP';
+                const success = item.renewal_resource_id ? '原 IP 已续期' : '独享 IP 已开通';
+                return more(label, () => run(endpoint('/fulfillment/jobs', item.id, '/provision'), 'POST', undefined, success));
               }
               return null;
             }),

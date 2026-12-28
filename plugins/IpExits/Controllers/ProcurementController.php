@@ -47,15 +47,18 @@ class ProcurementController extends Controller
         return $this->success(['id' => $id]);
     }
 
-    public function purchase(string $requestId)
+    public function purchase(Request $request, string $requestId)
     {
+        $data = $request->validate(['retry_attempt_id' => 'nullable|uuid']);
         try {
-            $jobId = app(ProcurementService::class)->begin($requestId);
+            $jobId = app(ProcurementService::class)->begin($requestId, $data['retry_attempt_id'] ?? null);
         } catch (\RuntimeException $e) {
             return $this->fail([409, $e->getMessage()]);
         }
 
-        return $this->success(['job_id' => $jobId]);
+        return $jobId
+            ? $this->success(['job_id' => $jobId])
+            : $this->fail([409, '该订单正在采购，请等待供应商返回结果']);
     }
 
     public function purchaseInventory(Request $request)

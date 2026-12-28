@@ -123,7 +123,12 @@ class PlanFulfillmentSettings
 
         $binding = PlanOption::firstOrNew(['plan_id' => $plan->id]);
         $countries = $hooks['ip_countries'] ?? $binding->countries ?? [];
-        if ($policy->mode === FulfillmentPolicy::AUTOMATIC && collect($countries)->contains(fn ($country) => blank($country['city'] ?? null))) {
+        if ($policy->source === FulfillmentPolicy::RANDOM_INVENTORY) {
+            foreach ($countries as &$country) {
+                unset($country['city']);
+            }
+            unset($country);
+        } elseif ($policy->mode === FulfillmentPolicy::AUTOMATIC && collect($countries)->contains(fn ($country) => blank($country['city'] ?? null))) {
             throw ValidationException::withMessages(['hooks.ip_countries' => '请为每个选项填写供应商使用的城市名称']);
         }
         $binding->fill(['fulfillment_policy_id' => $policyId, 'countries' => array_values($countries)])->save();

@@ -61,7 +61,7 @@ class SharedIpProcurementTest extends TestCase
         $resource = DB::table('ip_resources')->first();
         $this->assertSame('available', $resource->status);
 
-        $machine = ServerMachine::create([
+        $machine = ServerMachine::forceCreate([
             'name' => 'Entry server', 'token' => Str::random(32), 'is_active' => true,
             'ip_ingress' => ['type' => 'trojan', 'host' => 'entry.example.test', 'port' => '18510-18512', 'rate' => 1],
         ]);
@@ -107,7 +107,7 @@ class SharedIpProcurementTest extends TestCase
         $this->assertSame('18511', (string) $node->refresh()->port);
         $this->assertContains($node->id, array_column(ServerService::getAvailableServers($otherUser), 'id'));
 
-        $second = ServerMachine::create([
+        $second = ServerMachine::forceCreate([
             'name' => 'Second entry', 'token' => Str::random(32), 'is_active' => true,
             'ip_ingress' => array_replace($machine->ip_ingress, ['port' => '20000-20002']),
         ]);
@@ -157,14 +157,15 @@ class SharedIpProcurementTest extends TestCase
             'group_id' => $group->id, 'expired_at' => now()->addDay()->timestamp, 'transfer_enable' => 1024]);
         $other = $owner->replicate()->forceFill(['email' => 'other@example.test', 'uuid' => (string) Str::uuid(), 'token' => Str::random(32)]);
         $other->save();
-        $machine = ServerMachine::create([
+        $machine = ServerMachine::forceCreate([
             'name' => 'Entry server', 'token' => Str::random(32), 'is_active' => true,
             'ip_ingress' => ['type' => 'trojan', 'host' => 'entry.example.test', 'port' => '18520-18521', 'rate' => 1],
         ]);
         $resource = (string) Str::uuid();
         $endpoint = Crypt::encryptString(json_encode(['host' => '192.0.2.20', 'port' => 1080, 'username' => 'fixture', 'password' => 'fixture']));
+        $providerId = $this->provider();
         DB::table('ip_resources')->insert(['id' => $resource, 'status' => 'available',
-            'provider_id' => $this->provider(), 'public_ip' => '192.0.2.20', 'expires_at' => now()->addDays(2),
+            'provider_id' => $providerId, 'external_id' => '102', 'public_ip' => '192.0.2.20', 'expires_at' => now()->addDays(2),
             'meta' => json_encode(['endpoint' => $endpoint])]);
 
         $url = "/api/v1/ip-exits/inventory/{$resource}/assign-user";
@@ -186,13 +187,27 @@ class SharedIpProcurementTest extends TestCase
             ->assertJsonPath('data.inventory.0.status', 'bound')
             ->assertJsonPath('data.inventory.0.owner_email', $owner->email)
             ->assertJsonPath('data.inventory.0.node_name', $node->name)
-            ->assertJsonPath('data.inventory.0.access_expires_at', gmdate('Y-m-d H:i:s', $owner->expired_at))
+            ->assertJsonPath('data.inventory.0.access_expires_at', now()->setTimestamp($owner->expired_at)->toDateTimeString())
             ->assertJsonPath('data.inventory.0.can_manage_share', false);
+
+        $extendedLease = now()->addDays(30);
+        Http::fake(['https://api.wanzihk.com/api/N1/OpenApiList' => Http::response([
+            'Code' => 1000, 'Data' => ['count' => 1, 'results' => [[
+                'proxy_id' => 102, 'proxy_address' => '192.0.2.20', 'port' => 1080,
+                'username' => 'fixture', 'password' => 'fixture', 'country_code' => 'JP',
+                'proxy_status' => 1, 'expired_at_unix' => $extendedLease->timestamp,
+            ]]],
+        ])]);
+        app(ProcurementService::class)->sync($providerId);
+        $this->assertDatabaseHas('ip_resources', ['id' => $resource, 'status' => 'bound', 'expires_at' => $extendedLease->toDateTimeString()]);
+        $this->assertDatabaseHas('ip_exit_links', ['resource_id' => $resource,
+            'expires_at' => now()->setTimestamp($owner->expired_at)->toDateTimeString()]);
 
         $this->travel(2)->days();
         app(FulfillmentService::class)->sweep();
         $this->assertDatabaseHas('ip_subscription_grants', ['resource_id' => $resource, 'status' => 'expired']);
         $this->assertDatabaseMissing('v2_server', ['id' => $node->id]);
+        $this->assertDatabaseHas('ip_resources', ['id' => $resource, 'status' => 'available']);
     }
 
     public function test_existing_ingress_moves_to_its_machine_and_allocates_a_single_port(): void

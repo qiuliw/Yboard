@@ -9,6 +9,7 @@ use App\Models\Server;
 use App\Models\ServerGroup;
 use App\Models\ServerMachine;
 use App\Models\User;
+use App\Services\OrderService;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
@@ -19,6 +20,8 @@ use Plugin\IpExits\Models\PlanOption;
 
 class FulfillmentService
 {
+    public function __construct(private readonly IpInventory $inventory) {}
+
     public function reserveOrder(Order $order, ?string $country = null): void
     {
         if ($order->period === Plan::PERIOD_RESET_TRAFFIC) {
@@ -28,20 +31,43 @@ class FulfillmentService
         $binding = PlanOption::whereKey($order->plan_id)->lockForUpdate()->first();
         $policy = $binding?->fulfillmentPolicy;
         $choice = PlanFulfillmentSettings::countryChoice($binding, $country);
-        if ($choice !== null) {
-            if (!$policy) {
-                throw new ApiException('请选择该套餐支持的国家或地区', 422);
-            }
-            $this->createRequest($order, $policy, 'awaiting_payment', [
-                'country' => $choice['code'], 'city' => $choice['city'] ?? null,
-            ]);
-        }
-        if ($policy?->mode !== FulfillmentPolicy::AUTOMATIC) {
+        Order::whereKey($order->id)->update(['ip_fulfillment_snapshotted' => true]);
+        if (!$policy) {
             return;
         }
 
-        // Order creation holds this transaction open until the reservation is committed.
-        $ingress = $this->machineIngress($policy->machine_id);
+        $user = User::findOrFail($order->user_id);
+        $months = OrderService::STR_TO_TIME[$order->period] ?? null;
+        $from = (int) $order->type === Order::TYPE_UPGRADE ? time() : max(time(), (int) $user->expired_at);
+        $requiredUntil = $months ? Carbon::createFromTimestamp($from)->addMonths($months)->setTimezone(config('app.timezone')) : null;
+        $renewal = (int) $order->type === Order::TYPE_RENEWAL ? $this->activeResource($order) : null;
+        if ($renewal) {
+            if ($choice && $choice['code'] !== $renewal->country) {
+                throw new ApiException('续费保留原独享 IP，请选择当前出口的国家或地区。', 409);
+            }
+            if (!$this->inventory->hasLease($renewal, $requiredUntil?->toDateTimeString())) {
+                throw new ApiException('原独享 IP 的租期不足，请联系管理员续期后再购买。', 409);
+            }
+        }
+
+        $request = $this->createRequest($order, $policy, 'awaiting_payment', $requiredUntil, $choice, $renewal);
+        if (!$renewal && $request->source === FulfillmentPolicy::PROCUREMENT
+            && ProcurementService::settingsFor($request, $policy)['days'] > ProcurementService::MAX_RENTAL_DAYS) {
+            throw new ApiException('该套餐周期超出上游可采购的 IP 租期。', 409);
+        }
+        if (!$renewal && $request->source === FulfillmentPolicy::RANDOM_INVENTORY) {
+            $resource = $this->inventory->pick($request);
+            if (!$resource) {
+                throw new ApiException('该地区暂无租期足够的独享 IP，请稍后再试。', 409);
+            }
+            $this->inventory->reserve($request, $resource);
+        }
+
+        if ($policy->mode !== FulfillmentPolicy::AUTOMATIC || $renewal) {
+            return;
+        }
+
+        $ingress = $this->machineIngress($request->ingress_machine_id);
         if (!$ingress) {
             throw new ApiException('独享 IP 暂不可购买，请稍后再试', 409);
         }
@@ -55,10 +81,16 @@ class FulfillmentService
 
     public function releaseUnpaidOrder(Order $order): void
     {
-        DB::table('ip_fulfillment_jobs')->where('order_id', $order->id)
-            ->where('status', 'awaiting_payment')->delete();
-        DB::table('ip_requests')->where('order_id', $order->id)
-            ->where('status', 'awaiting_payment')->delete();
+        $request = DB::table('ip_requests')->where('order_id', $order->id)
+            ->where('status', 'awaiting_payment')->lockForUpdate()->first();
+        if ($request) {
+            if ($request->source === FulfillmentPolicy::RANDOM_INVENTORY && $request->resource_id) {
+                $this->inventory->releaseReservation($request);
+            }
+            DB::table('ip_requests')->where('id', $request->id)->update(['status' => 'cancelled', 'updated_at' => now()]);
+        }
+        DB::table('ip_fulfillment_jobs')->where('order_id', $order->id)->where('status', 'awaiting_payment')
+            ->update($this->releasedPort() + ['status' => 'cancelled', 'updated_at' => now()]);
     }
 
     public function queuePaidOrder(Order $order): void
@@ -67,38 +99,57 @@ class FulfillmentService
             return;
         }
 
-        $request = DB::table('ip_requests')->where('order_id', $order->id)->first();
-        $policy = $request?->policy_id
-            ? FulfillmentPolicy::find($request->policy_id)
-            : PlanOption::find($order->plan_id)?->fulfillmentPolicy;
-        if (!$policy && !$request?->policy_id) {
+        $request = DB::table('ip_requests')->where('order_id', $order->id)->lockForUpdate()->first();
+        if (!$request && $order->ip_fulfillment_snapshotted) {
             return;
+        }
+
+        $expiry = $order->user()->value('expired_at');
+        $requiredUntil = $expiry ? Carbon::createFromTimestamp($expiry, config('app.timezone')) : null;
+        if (!$request) {
+            // Older checkouts and manually assigned orders have no checkout snapshot.
+            $policy = PlanOption::find($order->plan_id)?->fulfillmentPolicy;
+            if (!$policy) {
+                return;
+            }
+            $renewal = (int) $order->type === Order::TYPE_RENEWAL ? $this->activeResource($order) : null;
+            $request = $this->createRequest($order, $policy, 'paid', $requiredUntil, renewal: $renewal);
+        } elseif (in_array($request->status, ['awaiting_payment', 'pending'], true)) {
+            DB::table('ip_requests')->where('id', $request->id)->update([
+                'status' => 'paid', 'required_until' => $requiredUntil, 'updated_at' => now(),
+            ]);
         }
 
         DB::table('ip_fulfillment_jobs')->insertOrIgnore($this->jobAttributes($order, 'pending'));
-        DB::table('ip_fulfillment_jobs')->where('order_id', $order->id)
-            ->where('status', 'awaiting_payment')->update(['status' => 'pending', 'updated_at' => now()]);
-
-        if ($request) {
-            DB::table('ip_requests')->where('id', $request->id)
-                ->whereIn('status', ['awaiting_payment', 'pending'])
-                ->update([
-                    'status' => 'paid',
-                    'policy_id' => $request->policy_id ?? $policy?->id,
-                    'updated_at' => now(),
-                ] + ProcurementService::settingsFor($request, $policy));
-            return;
-        }
-
-        $this->createRequest($order, $policy, 'paid');
+        DB::table('ip_fulfillment_jobs')->where('order_id', $order->id)->where('status', 'awaiting_payment')
+            ->update(['status' => 'pending', 'updated_at' => now()]);
     }
 
-    private function createRequest(Order $order, FulfillmentPolicy $policy, string $status, array $location = []): void
-    {
-        DB::table('ip_requests')->insert($location + $policy->purchaseSettings() + [
+    private function createRequest(
+        Order $order,
+        FulfillmentPolicy $policy,
+        string $status,
+        ?Carbon $requiredUntil,
+        ?array $choice = null,
+        ?object $renewal = null,
+    ): object {
+        $purchase = $policy->purchaseSettings();
+        $purchase['country'] = $renewal?->country ?? $choice['code'] ?? $purchase['country'];
+        if ($choice) {
+            $purchase['city'] = $choice['city'] ?? ($choice['code'] === $policy->country ? $policy->city : null);
+        }
+        if ($policy->source === FulfillmentPolicy::RANDOM_INVENTORY) {
+            $purchase['city'] = null;
+        }
+
+        $request = $purchase + [
             'policy_id' => $policy->id,
-            'source' => $policy->source,
+            'source' => $policy->source ?: FulfillmentPolicy::PROCUREMENT,
+            'fulfillment_mode' => $policy->mode,
+            'ingress_machine_id' => $policy->machine_id,
             'egress_machine_id' => $policy->egress_machine_id,
+            'renewal_resource_id' => $renewal?->id,
+            'required_until' => $requiredUntil?->toDateTimeString(),
             'id' => (string) Str::uuid(),
             'user_id' => $order->user_id,
             'order_id' => $order->id,
@@ -107,7 +158,20 @@ class FulfillmentService
             'status' => $status,
             'created_at' => now(),
             'updated_at' => now(),
-        ]);
+        ];
+        DB::table('ip_requests')->insert($request);
+        return (object) $request;
+    }
+
+    private function activeResource(Order $order): ?object
+    {
+        return DB::table('ip_subscription_grants as grant')
+            ->join('ip_resources as resource', 'resource.id', '=', 'grant.resource_id')
+            ->join('ip_exit_links as link', 'link.resource_id', '=', 'resource.id')
+            ->where('grant.user_id', $order->user_id)->where('grant.plan_id', $order->plan_id)
+            ->where('grant.status', 'active')->where('grant.expires_at', '>', now())
+            ->where('resource.status', 'bound')->where('link.enabled', true)->where('link.expires_at', '>', now())
+            ->orderByDesc('grant.created_at')->first(['resource.id', 'resource.country', 'resource.expires_at']);
     }
 
     private function jobAttributes(Order $order, string $status): array
@@ -128,10 +192,16 @@ class FulfillmentService
         $this->expire();
         $pending = DB::table('ip_fulfillment_jobs as job')
             ->join('ip_requests as request', 'request.order_id', '=', 'job.order_id')
-            ->join('ip_fulfillment_policies as policy', 'policy.id', '=', 'request.policy_id')
-            ->where('job.status', 'pending')
-            ->where('policy.mode', FulfillmentPolicy::AUTOMATIC)
-            ->distinct()->orderBy('job.created_at')->limit(3)->get(['job.id', 'job.created_at'])->pluck('id');
+            ->leftJoin('ip_fulfillment_policies as policy', 'policy.id', '=', 'request.policy_id')
+            ->whereRaw('COALESCE(request.fulfillment_mode, policy.mode) = ?', [FulfillmentPolicy::AUTOMATIC])
+            ->where(function ($query) {
+                $query->where('job.status', 'pending')->orWhere(function ($waiting) {
+                    $waiting->where('job.status', 'awaiting_resource')->where('job.updated_at', '<=', now()->subMinutes(2))
+                        ->where(fn ($kind) => $kind->where('request.source', FulfillmentPolicy::RANDOM_INVENTORY)
+                            ->orWhereNotNull('request.renewal_resource_id'));
+                });
+            })
+            ->orderBy('job.updated_at')->limit(3)->pluck('job.id');
         foreach ($pending as $jobId) {
             try {
                 $this->fulfill($jobId, automatic: true);
@@ -139,12 +209,8 @@ class FulfillmentService
                 $reason = $e::class === \RuntimeException::class
                     ? $e->getMessage()
                     : '开通未完成，请核对采购记录与入口配置';
-                DB::table('ip_fulfillment_jobs')->where('id', $jobId)->where('status', 'pending')
-                    ->update([
-                        'status' => 'failed', 'last_error' => $reason,
-                        'ingress_host' => null, 'ingress_port' => null, 'ingress_server_port' => null,
-                        'ingress_machine_id' => null, 'updated_at' => now(),
-                    ]);
+                DB::table('ip_fulfillment_jobs')->where('id', $jobId)->whereIn('status', ['pending', 'awaiting_resource'])
+                    ->update($this->releasedPort() + ['status' => 'failed', 'last_error' => $reason, 'updated_at' => now()]);
                 Log::warning('Dedicated IP fulfillment did not complete', [
                     'job_id' => $jobId,
                     'error_type' => $e::class,
@@ -158,26 +224,51 @@ class FulfillmentService
     {
         $prepared = DB::transaction(function () use ($jobId, $automatic) {
             $job = $this->jobForUpdate($jobId);
-            if ($job->status !== 'pending') {
-                return null;
-            }
-            $this->paidOrder($job);
-            $request = DB::table('ip_requests')->where('order_id', $job->order_id)->lockForUpdate()->first();
-            $policy = $request?->policy_id ? FulfillmentPolicy::find($request->policy_id) : null;
-            if (!$policy) {
-                $this->awaitResource($jobId, '订单未关联履约策略');
-                return null;
-            }
-            if ($automatic && $policy->mode !== FulfillmentPolicy::AUTOMATIC) {
+            if ($job->status !== 'pending' && (!$automatic || $job->status !== 'awaiting_resource')) {
                 return null;
             }
 
-            $ingress = $this->machineIngress($policy->machine_id);
-            if (!in_array($request->status, ['paid', 'fulfilling'], true) || !$ingress) {
-                $this->awaitResource($jobId, '请检查采购供应商、采购配置和履约策略');
+            $order = $this->paidOrder($job);
+            $request = DB::table('ip_requests')->where('order_id', $job->order_id)->lockForUpdate()->first();
+            $policy = $request?->policy_id ? FulfillmentPolicy::find($request->policy_id) : null;
+            if (!$request || (!$policy && !$request->fulfillment_mode)) {
+                $this->awaitResource($jobId, '订单未关联履约策略');
                 return null;
             }
-            $random = ($request->source ?? $policy->source) === FulfillmentPolicy::RANDOM_INVENTORY && !$request->resource_id;
+            if ($automatic && ($request->fulfillment_mode ?? $policy?->mode) !== FulfillmentPolicy::AUTOMATIC) {
+                return null;
+            }
+
+            $user = User::whereKey($job->user_id)->lockForUpdate()->firstOrFail();
+            if (!$user->isActive() || (int) $user->plan_id !== (int) $job->plan_id) {
+                $this->awaitResource($jobId, '该账号当前未使用本单对应的套餐，请人工核对');
+                return null;
+            }
+            if (!in_array($request->status, ['paid', 'fulfilling'], true)) {
+                $this->awaitResource($jobId, '请检查订单履约状态');
+                return null;
+            }
+
+            $request->required_until ??= $user->expired_at
+                ? Carbon::createFromTimestamp($user->expired_at, config('app.timezone'))->toDateTimeString() : null;
+            $renewalId = $request->renewal_resource_id;
+            if (!$renewalId && !$request->fulfillment_mode && (int) $order->type === Order::TYPE_RENEWAL && !$request->resource_id) {
+                $renewalId = $this->activeResource($order)?->id;
+            }
+            if ($renewalId) {
+                $this->renewGrant($job, $request, $renewalId);
+                return null;
+            }
+
+            $request->egress_machine_id ??= $policy?->egress_machine_id;
+            $ingressId = $request->ingress_machine_id ?? $policy?->machine_id;
+            $ingress = $this->machineIngress($ingressId);
+            if (!$ingress) {
+                $this->awaitResource($jobId, '订单指定的接入服务器暂不可用');
+                return null;
+            }
+
+            $random = ($request->source ?? $policy?->source) === FulfillmentPolicy::RANDOM_INVENTORY;
             if ($random && DB::table('ip_jobs')->where('request_id', $request->id)->exists()) {
                 $this->awaitResource($jobId, '该订单已有采购记录，请先核对原采购结果');
                 return null;
@@ -197,61 +288,113 @@ class FulfillmentService
             }
 
             if ($random) {
-                $resource = $this->randomInventory($request->egress_machine_id ?? $policy->egress_machine_id, $request);
+                $resource = $this->stockFor($request);
                 if (!$resource) {
-                    DB::table('ip_fulfillment_jobs')->where('id', $jobId)->update([
-                        'ingress_host' => null, 'ingress_machine_id' => null,
-                        'ingress_port' => null, 'ingress_server_port' => null,
-                    ]);
-                    $this->awaitResource($jobId, '所选出口机器没有符合地区要求的可用库存');
+                    $this->awaitResource($jobId, '所选地区暂无在线且租期足够的库存');
                     return null;
                 }
 
                 $node = $this->exitNode($ingress, $resource, $port, '独享 IP', 'yboard-exclusive');
-                $this->activate($job, $resource, $node);
+                $this->bindExclusive($resource, $node, $user, $job->plan_id, $job->order_id, $request->required_until);
+                $this->completeJob($job, $resource->id, $node->id);
                 return null;
             }
 
-            return [$request, $ingress, $port];
+            if ($job->status !== 'pending') {
+                DB::table('ip_fulfillment_jobs')->where('id', $jobId)->update(['status' => 'pending', 'updated_at' => now()]);
+            }
+            return [$request, $ingress, $ingressId, $port];
         }, 3);
         if (!$prepared) {
             return;
         }
 
-        [$request, $ingress, $port] = $prepared;
+        [$request, $ingress, $ingressId, $port] = $prepared;
         if (!$request->resource_id) {
-            app(ProcurementService::class)->begin($request->id);
-            $request = DB::table('ip_requests')->where('id', $request->id)->first();
+            if (app(ProcurementService::class)->begin($request->id) === null) {
+                return;
+            }
+            $request->resource_id = DB::table('ip_requests')->where('id', $request->id)->value('resource_id');
         }
 
-        DB::transaction(function () use ($jobId, $request, $ingress, $port) {
+        DB::transaction(function () use ($jobId, $request, $ingress, $ingressId, $port) {
             $job = $this->jobForUpdate($jobId);
             if ($job->status !== 'pending') {
                 return;
             }
 
-            $currentPolicy = FulfillmentPolicy::find($request->policy_id);
-            $currentIngress = $this->machineIngress($currentPolicy?->machine_id);
+            $currentIngress = $this->machineIngress($ingressId);
             if (!$currentIngress || $currentIngress->getAttributes() !== $ingress->getAttributes()
                 || $job->ingress_host !== $currentIngress->host || (int) $job->ingress_machine_id !== $currentIngress->machine_id
                 || (int) $job->ingress_port !== $port || (int) $job->ingress_server_port !== $port) {
-                throw new \RuntimeException('履约策略或端口已变更，请核对后重新分配');
+                throw new \RuntimeException('接入服务器或端口已变更，请核对后重新分配');
             }
             [$usedPublic, $usedListen] = $this->usedPorts($currentIngress, $job->id);
             if (isset($usedPublic[$port]) || isset($usedListen[$port])) {
                 throw new \RuntimeException('接入服务器的预留端口已被占用，请重新分配');
             }
 
-            $resource = $this->resourceFor($job, $request->resource_id);
+            $this->paidOrder($job);
+            $user = User::whereKey($job->user_id)->lockForUpdate()->firstOrFail();
+            if (!$user->isActive() || (int) $user->plan_id !== (int) $job->plan_id) {
+                $this->awaitResource($jobId, '该账号当前未使用本单对应的套餐，请人工核对');
+                return;
+            }
+
+            $resource = $this->resourceFor($request, $request->resource_id);
+            if (!$this->inventory->hasLease($resource, $request->required_until)) {
+                $this->awaitResource($jobId, '上游出口的有效期不足，请核对租期后重试');
+                return;
+            }
             $node = $this->exitNode($currentIngress, $resource, $port, '独享 IP', 'yboard-exclusive');
-            $this->activate($job, $resource, $node);
+            $this->bindExclusive($resource, $node, $user, $job->plan_id, $job->order_id, $request->required_until);
+            $this->completeJob($job, $resource->id, $node->id);
         }, 3);
+    }
+
+    private function stockFor(object $request): ?object
+    {
+        if ($request->resource_id) {
+            $reserved = DB::table('ip_resources')->where('id', $request->resource_id)
+                ->where('purchase_request_id', $request->id)->where('status', 'reserved')
+                ->where('egress_machine_id', $request->egress_machine_id)->whereNull('user_id')->lockForUpdate()->first();
+            if ($reserved && $this->inventory->hasLease($reserved, $request->required_until) && $this->inventory->isReachable($reserved)) {
+                return $reserved;
+            }
+
+            $this->inventory->releaseReservation($request);
+        }
+
+        return $this->inventory->pick($request);
+    }
+
+    private function renewGrant(object $job, object $request, string $resourceId): void
+    {
+        $resource = DB::table('ip_resources')->where('id', $resourceId)->where('user_id', $job->user_id)
+            ->where('status', 'bound')->lockForUpdate()->first();
+        $link = DB::table('ip_exit_links')->where('resource_id', $resourceId)->where('enabled', true)->lockForUpdate()->first();
+        $grants = DB::table('ip_subscription_grants')->where('resource_id', $resourceId)
+            ->where('user_id', $job->user_id)->where('plan_id', $job->plan_id)->where('status', 'active');
+        if (!$resource || !$link || !$grants->lockForUpdate()->first() || !Server::whereKey($link->node_id)->where('enabled', true)->exists()) {
+            throw new \RuntimeException('原独享 IP 授权已解除，请人工核对该续费订单');
+        }
+        if (!$this->inventory->hasLease($resource, $request->required_until) || !$this->inventory->isReachable($resource)) {
+            $this->awaitResource($job->id, '原独享 IP 尚未续足租期或暂不可用');
+            return;
+        }
+
+        $expiry = max($link->expires_at, $request->required_until ?? $resource->expires_at);
+        $grants->update(['expires_at' => $expiry, 'updated_at' => now()]);
+        DB::table('ip_exit_links')->where('resource_id', $resource->id)->update([
+            'expires_at' => $expiry, 'revision' => $link->revision + 1, 'updated_at' => now(),
+        ]);
+        $this->completeJob($job, $resource->id, (int) $link->node_id);
     }
 
     public function shareInventory(string $resourceId, int $machineId, int|array $groupIds): int
     {
         return DB::transaction(function () use ($resourceId, $machineId, $groupIds) {
-            $resource = $this->availableInventory($resourceId);
+            $resource = $this->inventory->available($resourceId);
             $groups = $this->sharedGroups((array) $groupIds);
             $node = $this->newSharedNode($resource, $machineId);
             $node->forceFill(['show' => true, 'enabled' => true, 'group_ids' => $groups])->save();
@@ -268,8 +411,8 @@ class FulfillmentService
     public function assignInventoryToUser(string $resourceId, int $userId, int $machineId): int
     {
         return DB::transaction(function () use ($resourceId, $userId, $machineId) {
-            $resource = $this->availableInventory($resourceId);
             $user = User::whereKey($userId)->lockForUpdate()->firstOrFail();
+            $resource = $this->inventory->available($resourceId);
             if (!$user->isAvailable()) {
                 throw new \RuntimeException('该账号当前没有可用套餐');
             }
@@ -280,39 +423,6 @@ class FulfillmentService
 
             return $node->id;
         }, 3);
-    }
-
-    private function randomInventory(?string $machineId, object $request): ?object
-    {
-        $machine = $machineId ? DB::table('ip_exit_machines')->where('id', $machineId)
-            ->where('setup_status', 'online')->where('last_seen_at', '>=', now()->subSeconds(90))->first() : null;
-        $agent = json_decode($machine?->agent_status ?? '{}', true);
-        if (empty($agent['service_active']) || empty($agent['listeners'])) {
-            return null;
-        }
-
-        return DB::table('ip_resources')
-            ->where('egress_machine_id', $machineId)
-            ->whereIn('public_ip', $agent['listeners'])
-            ->where('status', 'available')
-            ->whereNull('user_id')->whereNull('purchase_request_id')
-            ->where('expires_at', '>', now())
-            ->when($request->country, fn ($query, $country) => $query->where('country', $country))
-            ->when($request->city, fn ($query, $city) => $query->where('city', $city))
-            ->whereNotExists(fn ($query) => $query->from('ip_exit_links')->whereColumn('resource_id', 'ip_resources.id'))
-            ->inRandomOrder()->lockForUpdate()->first();
-    }
-
-    private function availableInventory(string $resourceId): object
-    {
-        $resource = DB::table('ip_resources')->where('id', $resourceId)->lockForUpdate()->first();
-        if (!$resource || $resource->status !== 'available' || $resource->user_id || $resource->purchase_request_id
-            || !$resource->expires_at || Carbon::parse($resource->expires_at)->isPast()
-            || DB::table('ip_exit_links')->where('resource_id', $resourceId)->exists()) {
-            throw new \RuntimeException('出口已分配、已到期或不可用');
-        }
-
-        return $resource;
     }
 
     public function updateSharedInventory(string $resourceId, int $nodeId, int $revision, ?int $machineId, array $groupIds): int
@@ -333,6 +443,9 @@ class FulfillmentService
 
             $changes = ['revision' => $link->revision + 1, 'updated_at' => now()];
             if ($machineId !== null && (!$node || (int) $node->machine_id !== $machineId)) {
+                if (!$this->inventory->isReachable($resource)) {
+                    throw new \RuntimeException('出口当前不可用，请恢复连通后再更换接入服务器');
+                }
                 $replacement = $this->newSharedNode($resource, $machineId);
                 if ($node) {
                     $attributes = $replacement->only(array_keys($replacement->getAttributes()));
@@ -453,26 +566,31 @@ class FulfillmentService
         ]);
     }
 
-    private function activate(object $job, object $resource, Server $node): void
+    private function completeJob(object $job, string $resourceId, int $nodeId): void
     {
-        $order = $this->paidOrder($job);
-        $user = $order->user()->firstOrFail();
-        $this->bindExclusive($resource, $node, $user, $job->plan_id, $job->order_id);
         DB::table('ip_requests')->where('order_id', $job->order_id)
-            ->update(['resource_id' => $resource->id, 'status' => 'active', 'updated_at' => now()]);
+            ->update(['resource_id' => $resourceId, 'status' => 'active', 'updated_at' => now()]);
         DB::table('ip_fulfillment_jobs')->where('id', $job->id)->update([
             'status' => 'completed', 'last_error' => null,
             'meta' => json_encode(array_replace(json_decode($job->meta ?? '{}', true, flags: JSON_THROW_ON_ERROR), [
-                'resource_id' => $resource->id, 'node_id' => $node->id,
+                'resource_id' => $resourceId, 'node_id' => $nodeId,
             ]), JSON_THROW_ON_ERROR),
             'updated_at' => now(),
         ]);
     }
 
-    private function bindExclusive(object $resource, Server $node, User $user, int $planId, ?int $orderId = null): void
-    {
+    private function bindExclusive(
+        object $resource,
+        Server $node,
+        User $user,
+        int $planId,
+        ?int $orderId = null,
+        ?string $requiredUntil = null,
+    ): void {
         $expiry = Carbon::parse($resource->expires_at);
-        if ($user->expired_at) {
+        if ($requiredUntil) {
+            $expiry = Carbon::parse($requiredUntil);
+        } elseif ($user->expired_at) {
             $expiry = $expiry->min(Carbon::createFromTimestamp($user->expired_at, config('app.timezone')));
         }
         if ($expiry->isPast() || $user->banned
@@ -501,11 +619,12 @@ class FulfillmentService
             ->update(['user_id' => $user->id, 'status' => 'bound', 'updated_at' => now()]);
     }
 
-    private function resourceFor(object $job, string $resourceId): object
+    private function resourceFor(object $request, ?string $resourceId): object
     {
-        $request = DB::table('ip_requests')->where('order_id', $job->order_id)->lockForUpdate()->first();
-        $resource = DB::table('ip_resources')->where('id', $resourceId)->lockForUpdate()->first();
-        if (!$request || $request->resource_id !== $resourceId || !$resource || $resource->user_id || !$resource->expires_at
+        $current = DB::table('ip_requests')->where('id', $request->id)->lockForUpdate()->first();
+        $resource = $resourceId ? DB::table('ip_resources')->where('id', $resourceId)->lockForUpdate()->first() : null;
+        if (!$current || $current->resource_id !== $resourceId || !$resource || $resource->user_id || !$resource->expires_at
+            || !$this->inventory->isReachable($resource)
             || !in_array($resource->status, ['available', 'reserved'], true)
             || ($resource->purchase_request_id && $resource->purchase_request_id !== $request->id)
             || ($request->country && strcasecmp($request->country, (string) $resource->country) !== 0)
@@ -673,45 +792,66 @@ class FulfillmentService
         return $end <= 65535 ? [$start, $end] : [0, 0];
     }
 
+    private function releasedPort(): array
+    {
+        return ['ingress_host' => null, 'ingress_port' => null, 'ingress_server_port' => null, 'ingress_machine_id' => null];
+    }
+
     private function awaitResource(string $jobId, string $reason): void
     {
-        DB::table('ip_fulfillment_jobs')->where('id', $jobId)->update([
+        DB::table('ip_fulfillment_jobs')->where('id', $jobId)->update($this->releasedPort() + [
             'status' => 'awaiting_resource', 'last_error' => $reason, 'updated_at' => now(),
         ]);
     }
 
     private function expire(): void
     {
-        $ids = DB::table('ip_exit_links')->where('enabled', true)->where('expires_at', '<=', now())
-            ->orderBy('expires_at')->limit(100)->pluck('resource_id');
+        $ids = DB::table('ip_exit_links as link')->where('link.expires_at', '<=', now())
+            ->where(function ($query) {
+                $query->where('link.enabled', true)->orWhere(function ($retired) {
+                    $retired->whereNotExists(fn ($nodes) => $nodes->from('v2_server')->whereColumn('v2_server.id', 'link.node_id'))
+                        ->whereExists(fn ($resources) => $resources->from('ip_resources')
+                            ->whereColumn('ip_resources.id', 'link.resource_id')
+                            ->where('status', 'expired')->where('expires_at', '>', now()));
+                });
+            })
+            ->orderBy('link.expires_at')->limit(100)->pluck('link.resource_id');
         foreach ($ids as $resourceId) {
             DB::transaction(function () use ($resourceId) {
-                DB::table('ip_resources')->where('id', $resourceId)->lockForUpdate()->first();
+                $resource = DB::table('ip_resources')->where('id', $resourceId)->lockForUpdate()->first();
                 $link = DB::table('ip_exit_links')->where('resource_id', $resourceId)
-                    ->where('enabled', true)->where('expires_at', '<=', now())->lockForUpdate()->first();
-                if (!$link) {
+                    ->where('expires_at', '<=', now())->lockForUpdate()->first();
+                if (!$resource || !$link) {
                     return;
                 }
-                DB::table('ip_exit_links')->where('resource_id', $resourceId)
-                    ->update(['enabled' => false, 'updated_at' => now()]);
-                DB::table('ip_subscription_grants')->where('resource_id', $resourceId)->where('status', 'active')
-                    ->update(['status' => 'expired', 'updated_at' => now()]);
-                DB::table('ip_resources')->where('id', $resourceId)->update(['status' => 'expired', 'updated_at' => now()]);
+
+                $node = Server::find($link->node_id);
+                if (!$link->enabled && ($node || $resource->status !== 'expired' || !$this->inventory->hasLease($resource))) {
+                    return;
+                }
+
+                $grants = DB::table('ip_subscription_grants')->where('resource_id', $resourceId);
+                (clone $grants)->where('status', 'active')->update(['status' => 'expired', 'updated_at' => now()]);
                 DB::table('ip_requests')->where('resource_id', $resourceId)->where('status', 'active')
                     ->update(['status' => 'expired', 'updated_at' => now()]);
-                $node = Server::find($link->node_id);
-                if ($node && array_intersect(['yboard-exclusive', 'yboard-shared'], $node->tags ?? [])) {
-                    $node->delete();
-                    DB::table('ip_fulfillment_jobs')->where('status', 'completed')
-                        ->whereIn('order_id', DB::table('ip_subscription_grants')->where('resource_id', $resourceId)->select('order_id'))
-                        ->update([
-                            'ingress_host' => null, 'ingress_port' => null, 'ingress_server_port' => null,
-                            'ingress_machine_id' => null, 'updated_at' => now(),
-                        ]);
-                } elseif ($node) {
-                    $node->enabled = false;
-                    $node->save();
+
+                if ($node && !array_intersect(['yboard-exclusive', 'yboard-shared'], $node->tags ?? [])) {
+                    $node->forceFill(['enabled' => false])->save();
+                    DB::table('ip_exit_links')->where('resource_id', $resourceId)
+                        ->update(['enabled' => false, 'updated_at' => now()]);
+                    DB::table('ip_resources')->where('id', $resourceId)->update(['status' => 'expired', 'updated_at' => now()]);
+                    return;
                 }
+
+                $node?->delete();
+                DB::table('ip_exit_links')->where('resource_id', $resourceId)->delete();
+                DB::table('ip_resources')->where('id', $resourceId)->update([
+                    'status' => $this->inventory->hasLease($resource) ? 'available' : 'expired',
+                    'user_id' => null, 'purchase_request_id' => null, 'updated_at' => now(),
+                ]);
+                DB::table('ip_fulfillment_jobs')->where('status', 'completed')
+                    ->whereIn('order_id', $grants->select('order_id'))
+                    ->update($this->releasedPort() + ['updated_at' => now()]);
             }, 3);
         }
     }
