@@ -31,6 +31,13 @@ class EgressMachineController extends Controller
         }
     }
 
+    public function tasks(Request $request, string $machineId, EgressMachines $machines)
+    {
+        $values = $request->validate(['page' => 'nullable|integer|min:1']);
+        return $this->success($machines->tasks($machineId, (int) ($values['page'] ?? 1)))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
     public function queue(Request $request, string $machineId, EgressMachines $machines)
     {
         $values = $request->validate([
@@ -41,7 +48,7 @@ class EgressMachineController extends Controller
             'expires_at' => 'required_if:action,enable,enable_range|nullable|date_format:Y-m-d H:i:s|after:now',
         ]);
         try {
-            return $this->success(['id' => $machines->queue($machineId, $values['action'], $values)]);
+            return $this->success(['id' => $machines->queue($machineId, $values['action'], $values + ['operator_id' => $request->user()?->id])]);
         } catch (RuntimeException $exception) {
             return $this->fail([409, $exception::class === RuntimeException::class ? $exception->getMessage() : '出口任务创建失败。']);
         }

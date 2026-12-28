@@ -52,7 +52,13 @@ class FulfillmentPolicyController extends Controller
         return DB::transaction(function () use ($data) {
             $policy = empty($data['id']) ? new FulfillmentPolicy()
                 : FulfillmentPolicy::whereKey($data['id'])->lockForUpdate()->firstOrFail();
-            $policy->fill($data)->save();
+            $policy->fill($data);
+            if ($policy->exists && $policy->isDirty(['source', 'egress_machine_id'])
+                && DB::table('ip_requests')->where('policy_id', $policy->id)
+                    ->whereIn('status', ['awaiting_payment', 'pending', 'paid', 'fulfilling'])->exists()) {
+                return $this->fail([409, '策略还有未完成的订单，请处理完后再更换出口来源。']);
+            }
+            $policy->save();
 
             return $this->success($policy);
         });

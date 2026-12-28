@@ -1,13 +1,13 @@
 (() => {
   const {request} = window.yboardIp;
   const sections = {
+    inventory: '库存',
+    egressMachines: '出口机器',
     policies: '履约策略',
     machines: '接入服务器',
-    egressMachines: '出口机器',
     providers: '供应商',
-    requests: '采购申请',
-    inventory: '库存',
     jobs: '履约任务',
+    requests: '采购记录',
   };
   const egressActions = {probe: '连通性检查', reload: '重载 sing-box', enable: '启用出口', enable_range: '批量导入 IP', disable: '停用出口'};
   const modes = {
@@ -58,6 +58,10 @@
   const entryLabel = item => [item.machine_name, item.node_port]
     .filter(Boolean).join(' · ');
   const endpoint = (prefix, id, suffix = '') => `${prefix}/${encodeURIComponent(id)}${suffix}`;
+  const localDateTime = value => {
+    const date = value.replace('T', ' ');
+    return date.length === 16 ? date + ':00' : date;
+  };
 
   function describeDialog(type, item, data) {
     const options = rows => rows.map(({id, name}) => [String(id), name]);
@@ -156,18 +160,33 @@
               maxLength: 10000, placeholder: '204.202.12.1 - 204.202.12.253', hint: '每行一个 IP 或起止号段，也可用逗号分隔。'}] : []),
             ...(enabling ? [
               {name: 'country', label: '国家代码', required: true, placeholder: 'US', maxLength: 2},
-              {name: 'expires_at', label: '库存有效期（面板时间）', type: 'datetime-local', required: true},
+              {name: 'expires_at', label: '库存有效期（面板时间）', type: 'datetime-local', step: 1, required: true},
             ] : []),
           ],
-          values: {ip: '', ranges: '', country: '', expires_at: ''},
+          values: {ip: '', ranges: item.retryRanges ?? '', country: item.retryCountry ?? '',
+            expires_at: item.retryExpiry?.replace(' ', 'T') ?? ''},
           payload: values => enabling ? {action,
             ...(action === 'enable_range' ? {ranges: values.ranges} : {ip: values.ip}),
-            country: values.country.trim().toUpperCase(), expires_at: values.expires_at.replace('T', ' ') + ':00'}
+            country: values.country.trim().toUpperCase(), expires_at: localDateTime(values.expires_at)}
             : action === 'disable' ? {action, ip: values.ip} : {action},
         };
       }
       case 'egress-status':
         return {egressDetails: true, title: '出口机器状态', description: item.name, machineId: item.id};
+      case 'job-history':
+        return {
+          title: '履约详情', description: item.trade_no || String(item.order_id),
+          allocationDetails: [
+            ['状态', states[item.status] ?? item.status],
+            ['出口 IP', item.allocated_ip ?? '—'],
+            ['最近更新', item.updated_at ?? '—'],
+            ...(item.last_error ? [['当前失败原因', item.last_error]] : []),
+            ...(item.attempts ?? []).map(attempt => [
+              attempt.ended_at, `${attempt.error ?? states[attempt.status] ?? attempt.status}
+${attempt.retried_at} 重试`,
+            ]),
+          ],
+        };
       case 'provider': {
         const kinds = Object.entries(data.providerTypes);
         return {
@@ -411,30 +430,68 @@
       h(ui.DialogPanel, {title: dialog.title, description: dialog.description, showFooter: false},
         h('dl', {className: 'grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm'},
           dialog.allocationDetails.map(([label, value]) => h(react.Fragment, {key: label},
-            h('dt', {className: 'text-muted-foreground'}, label), h('dd', {className: 'break-all'}, value)))),
+            h('dt', {className: 'text-muted-foreground'}, label), h('dd', {className: 'whitespace-pre-line break-words'}, value)))),
         h('div', {className: 'flex justify-end'}, h(ui.Button, {variant: 'outline', size: 'sm', onClick: onClose}, '关闭')),
       ),
     );
   }
 
-  function EgressDetails({react, ui, dialog, machine, onClose}) {
+  function EgressDetails({react, ui, dialog, machine, onClose, open}) {
     const h = react.createElement;
+    const [page, setPage] = react.useState(1);
+    const [history, setHistory] = react.useState(null);
+    const [error, setError] = react.useState('');
+    const recent = machine?.tasks?.[0]?.updated_at ?? '';
+    react.useEffect(() => {
+      const pending = new AbortController();
+      setError('');
+      request(endpoint('/egress-machines', dialog.machineId, '/tasks') + '?page=' + page, {signal: pending.signal})
+        .then(result => { if (!pending.signal.aborted) setHistory(result); })
+        .catch(failure => { if (!pending.signal.aborted) setError(failure.message); });
+      return () => pending.abort();
+    }, [page, recent, dialog.machineId]);
+
+    function taskRow(task) {
+      const outcome = task.result ?? {};
+      const attempts = Object.entries(outcome.checks ?? {});
+      const failed = attempts.filter(([, check]) => !check.ok).map(([ip]) => ip);
+      const passed = attempts.length - failed.length;
+      const target = outcome.target ?? {};
+      const retry = failed.length > 0 && task.action === 'enable_range' && target.country;
+      return h('li', {key: task.id, className: 'space-y-1 py-3'},
+        h('div', {className: 'flex items-center justify-between gap-2'},
+          h('span', {className: 'font-medium'}, egressActions[task.action]),
+          h(ui.Badge, {variant: task.status === 'failed' ? 'destructive' : 'secondary'}, states[task.status] ?? task.status)),
+        h('p', {className: 'text-muted-foreground'}, [task.created_at, outcome.count ? outcome.count + ' 个 IP' : null,
+          outcome.operator_id ? '管理员 #' + outcome.operator_id : null].filter(Boolean).join(' · ')),
+        attempts.length ? h('p', null, `${passed} 个通过 · ${failed.length} 个失败`) : null,
+        outcome.error ? h('p', {className: 'text-destructive'}, outcome.error) : null,
+        target.ranges || target.ip || failed.length ? h('details', {open: failed.length > 0},
+          h('summary', {className: 'cursor-pointer text-muted-foreground'}, '任务明细'),
+          target.ranges || target.ip ? h('p', {className: 'whitespace-pre-line break-words'}, target.ranges ?? target.ip) : null,
+          target.expires_at ? h('p', {className: 'text-muted-foreground'}, [target.country, '有效期至 ' + target.expires_at].filter(Boolean).join(' · ')) : null,
+          failed.length ? h('p', {className: 'break-words text-destructive'}, '失败 IP ' + failed.join('、')) : null,
+        ) : null,
+        retry ? h(ui.Button, {variant: 'outline', size: 'sm',
+          disabled: !machine?.online || machine.tasks.some(item => item.status === 'pending'),
+          onClick: () => open('egress-enable_range', {...machine, retryRanges: failed.join('\n'),
+            retryCountry: target.country, retryExpiry: target.expires_at})}, '重试失败地址') : null);
+    }
+
+    const tasks = history?.items ?? machine?.tasks ?? [];
     return h(ui.Dialog, {open: true, onOpenChange: opened => { if (!opened) onClose(); }},
       h(ui.DialogPanel, {title: dialog.title, description: dialog.description, showFooter: false},
         h('div', {className: 'space-y-4 text-sm'},
-          h('div', null, h('h3', {className: 'font-medium'}, '已监听出口'),
-            h('p', {className: 'text-muted-foreground'}, (machine?.agent?.listeners ?? []).join('、') || '暂无')),
-          h('div', null, h('h3', {className: 'font-medium'}, '最近任务'),
-            machine?.tasks?.length ? h('ul', {className: 'divide-y'}, machine.tasks.map(task => h('li',
-              {key: task.id, className: 'space-y-1 py-2'},
-              h('div', {className: 'flex items-center justify-between gap-2'},
-                h('span', null, egressActions[task.action]),
-                h(ui.Badge, {variant: task.status === 'failed' ? 'destructive' : 'secondary'}, states[task.status])),
-              h('p', {className: 'text-muted-foreground'}, task.updated_at),
-              task.result.error ? h('p', {className: 'text-destructive'}, task.result.error) : null,
-              ...Object.entries(task.result.checks ?? {}).map(([ip, check]) =>
-                h('p', {key: ip}, ip + ' · ' + (check.ok ? '出网通过' : '出网失败'))))))
-              : h('p', {className: 'text-muted-foreground'}, '暂无任务')))));
+          h('div', {className: 'flex flex-wrap items-center justify-between gap-2'},
+            h('h3', {className: 'font-medium'}, '出口任务'),
+            h(ui.Badge, {variant: 'outline'}, '监听 ' + (machine?.agent?.listeners?.length ?? 0))),
+          error ? h('p', {role: 'alert', className: 'text-destructive'}, error) : null,
+          tasks.length ? h('ul', {className: 'divide-y'}, tasks.map(taskRow))
+            : h('p', {className: 'text-muted-foreground'}, '暂无任务'),
+          history?.pages > 1 ? h('div', {className: 'flex items-center justify-end gap-2'},
+            h(ui.Button, {variant: 'outline', size: 'sm', disabled: page === 1, onClick: () => setPage(page - 1)}, '上一页'),
+            h('span', {className: 'tabular-nums'}, page + ' / ' + history.pages),
+            h(ui.Button, {variant: 'outline', size: 'sm', disabled: page === history.pages, onClick: () => setPage(page + 1)}, '下一页')) : null)));
   }
 
   function describeTable(tab, data, open, run, {edit, remove, more, menu, badge, details}) {
@@ -545,7 +602,6 @@
           columns: [
             cell('出口 IP', item => item.public_ip),
             cell('库存来源', item => egressMachines.get(item.egress_machine_id) ?? providers.get(item.provider_id) ?? '—'),
-            cell('外部 ID', item => item.egress_machine_id ? null : item.external_id),
             cell('地区', region),
             cell('状态', showStatus, state),
             cell('使用者', item => item.owner_email ?? (item.owner_id ? `用户 #${item.owner_id}` : null)),
@@ -586,7 +642,11 @@
             cell('订单', item => item.trade_no || item.order_id),
             cell('套餐', item => item.plan_name),
             cell('状态', showStatus, state),
-            cell('处理结果', item => purchaseFailureText(item.purchase_failure) || item.last_error),
+            cell('出口 IP', item => item.allocated_ip),
+            cell('处理结果', item => {
+              const result = purchaseFailureText(item.purchase_failure) || item.last_error;
+              return result || item.attempts?.length ? details(result ?? '查看重试记录', () => open('job-history', item)) : null;
+            }, item => purchaseFailureText(item.purchase_failure) || item.last_error),
             actions(item => {
               if (!item.policy_id) return null;
               if (['failed', 'awaiting_resource', 'blocked'].includes(item.status)) {
@@ -653,7 +713,7 @@
     const badge = (label, variant = 'secondary') => h(ui.Badge, {variant}, label);
     const details = (label, onClick) => h(ui.Button, {
       variant: 'link', size: 'sm', className: 'h-auto px-0 underline', onClick, 'aria-haspopup': 'dialog',
-      'aria-label': `${label}，查看采购详情`, title: '查看采购详情',
+      'aria-label': `${label}，查看详情`, title: '查看详情',
     }, label);
     const config = describeTable(tab, data, open, run, {edit, remove, more, menu, badge, details});
     const columns = config.columns.map(({name, get, filter, actions}) => actions ? {
@@ -708,7 +768,7 @@
     const controller = react.useRef(null);
     const mutation = react.useRef(false);
     const mounted = react.useRef(false);
-    const [tab, setTab] = react.useState('policies');
+    const [tab, setTab] = react.useState('inventory');
     const [data, setData] = react.useState(null);
     const [loading, setLoading] = react.useState(true);
     const [error, setError] = react.useState('');
@@ -797,7 +857,7 @@
           )
         ),
       ) : loading ? h('div', {role: 'status', className: 'rounded-md border p-6 text-sm text-muted-foreground'}, '正在加载…') : null,
-      dialog?.egressDetails ? h(EgressDetails, {react, ui, dialog, onClose: close,
+      dialog?.egressDetails ? h(EgressDetails, {react, ui, dialog, onClose: close, open,
         machine: data.egressMachines.find(item => item.id === dialog.machineId)})
         : dialog?.purchaseDetails ? h(PurchaseDetails, {react, ui, dialog, onClose: close})
         : dialog?.allocationDetails ? h(AllocationDetails, {react, ui, dialog, onClose: close}) : dialog ? h(Editor, {

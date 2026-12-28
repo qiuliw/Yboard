@@ -97,6 +97,8 @@ class FulfillmentService
     {
         DB::table('ip_requests')->insert($location + $policy->purchaseSettings() + [
             'policy_id' => $policy->id,
+            'source' => $policy->source,
+            'egress_machine_id' => $policy->egress_machine_id,
             'id' => (string) Str::uuid(),
             'user_id' => $order->user_id,
             'order_id' => $order->id,
@@ -175,7 +177,11 @@ class FulfillmentService
                 $this->awaitResource($jobId, '请检查采购供应商、采购配置和履约策略');
                 return null;
             }
-            $random = $policy->source === FulfillmentPolicy::RANDOM_INVENTORY && !$request->resource_id;
+            $random = ($request->source ?? $policy->source) === FulfillmentPolicy::RANDOM_INVENTORY && !$request->resource_id;
+            if ($random && DB::table('ip_jobs')->where('request_id', $request->id)->exists()) {
+                $this->awaitResource($jobId, '该订单已有采购记录，请先核对原采购结果');
+                return null;
+            }
             if (!$request->resource_id && !$random) {
                 $purchase = ProcurementService::settingsFor($request, $policy);
                 if (!$automatic || !$purchase['provider_id'] || !$purchase['city'] || !$purchase['days']) {
@@ -191,7 +197,7 @@ class FulfillmentService
             }
 
             if ($random) {
-                $resource = $this->randomInventory($policy, $request);
+                $resource = $this->randomInventory($request->egress_machine_id ?? $policy->egress_machine_id, $request);
                 if (!$resource) {
                     DB::table('ip_fulfillment_jobs')->where('id', $jobId)->update([
                         'ingress_host' => null, 'ingress_machine_id' => null,
@@ -276,14 +282,18 @@ class FulfillmentService
         }, 3);
     }
 
-    private function randomInventory(FulfillmentPolicy $policy, object $request): ?object
+    private function randomInventory(?string $machineId, object $request): ?object
     {
-        if (!$policy->egress_machine_id) {
+        $machine = $machineId ? DB::table('ip_exit_machines')->where('id', $machineId)
+            ->where('setup_status', 'online')->where('last_seen_at', '>=', now()->subSeconds(90))->first() : null;
+        $agent = json_decode($machine?->agent_status ?? '{}', true);
+        if (empty($agent['service_active']) || empty($agent['listeners'])) {
             return null;
         }
 
         return DB::table('ip_resources')
-            ->where('egress_machine_id', $policy->egress_machine_id)
+            ->where('egress_machine_id', $machineId)
+            ->whereIn('public_ip', $agent['listeners'])
             ->where('status', 'available')
             ->whereNull('user_id')->whereNull('purchase_request_id')
             ->where('expires_at', '>', now())
@@ -452,7 +462,9 @@ class FulfillmentService
             ->update(['resource_id' => $resource->id, 'status' => 'active', 'updated_at' => now()]);
         DB::table('ip_fulfillment_jobs')->where('id', $job->id)->update([
             'status' => 'completed', 'last_error' => null,
-            'meta' => json_encode(['resource_id' => $resource->id, 'node_id' => $node->id], JSON_THROW_ON_ERROR),
+            'meta' => json_encode(array_replace(json_decode($job->meta ?? '{}', true, flags: JSON_THROW_ON_ERROR), [
+                'resource_id' => $resource->id, 'node_id' => $node->id,
+            ]), JSON_THROW_ON_ERROR),
             'updated_at' => now(),
         ]);
     }
@@ -461,7 +473,7 @@ class FulfillmentService
     {
         $expiry = Carbon::parse($resource->expires_at);
         if ($user->expired_at) {
-            $expiry = $expiry->min(Carbon::createFromTimestamp($user->expired_at));
+            $expiry = $expiry->min(Carbon::createFromTimestamp($user->expired_at, config('app.timezone')));
         }
         if ($expiry->isPast() || $user->banned
             || DB::table('ip_exit_links')->where('resource_id', $resource->id)->exists()

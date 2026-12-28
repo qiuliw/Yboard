@@ -88,6 +88,23 @@ class EgressMachines
             })->all();
     }
 
+    public function tasks(string $machineId, int $page): array
+    {
+        abort_unless(DB::table('ip_exit_machines')->where('id', $machineId)->exists(), 404);
+        $tasks = DB::table('ip_exit_machine_tasks')->where('machine_id', $machineId)
+            ->latest('created_at')->orderByDesc('id')
+            ->paginate(12, ['id', 'action', 'status', 'result', 'created_at', 'updated_at'], 'page', $page);
+
+        return [
+            'items' => $tasks->getCollection()->map(function ($task) {
+                $task->result = json_decode($task->result ?? '{}', true);
+                return $task;
+            }),
+            'page' => $tasks->currentPage(),
+            'pages' => $tasks->lastPage(),
+        ];
+    }
+
     public function queue(string $machineId, string $action, array $options): string
     {
         return DB::transaction(function () use ($machineId, $action, $options) {
@@ -105,9 +122,15 @@ class EgressMachines
                 default => null,
             };
             $id = (string) Str::uuid();
+            $audit = [
+                'target' => array_intersect_key($options, array_flip(['ip', 'ranges', 'country', 'expires_at'])),
+                'count' => count($payload['resources'] ?? ($payload ? [$payload] : [])),
+                'operator_id' => $options['operator_id'] ?? null,
+            ];
             DB::table('ip_exit_machine_tasks')->insert([
                 'id' => $id, 'machine_id' => $machineId, 'action' => $action, 'status' => 'pending',
                 'payload' => $payload ? Crypt::encryptString(json_encode($payload, JSON_THROW_ON_ERROR)) : null,
+                'result' => json_encode($audit, JSON_THROW_ON_ERROR),
                 'created_at' => now(), 'updated_at' => now(),
             ]);
             return $id;
@@ -252,7 +275,8 @@ class EgressMachines
         };
         DB::table('ip_exit_machine_tasks')->where('id', $task->id)->update([
             'status' => $status, 'payload' => null,
-            'result' => json_encode($result, JSON_THROW_ON_ERROR), 'updated_at' => now(),
+            'result' => json_encode(json_decode($task->result ?? '{}', true) + $result, JSON_THROW_ON_ERROR),
+            'updated_at' => now(),
         ]);
     }
 
