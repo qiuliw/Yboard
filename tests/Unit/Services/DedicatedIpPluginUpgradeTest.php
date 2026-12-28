@@ -30,11 +30,10 @@ class DedicatedIpPluginUpgradeTest extends TestCase
     public function test_existing_installations_merge_without_losing_business_data(?bool $exits, ?bool $commerce): void
     {
         $pluginMigrations = glob(base_path('plugins/IpExits/database/migrations/*.php'));
-        $policyMigration = base_path('plugins/IpExits/database/migrations/2026_12_07_000001_create_ip_fulfillment_policies.php');
-        $purchasePolicyMigration = base_path('plugins/IpExits/database/migrations/2026_12_07_000002_move_procurement_into_ip_policies.php');
-        $retirement = base_path('plugins/IpExits/database/migrations/2026_12_07_000003_retire_legacy_ip_configuration.php');
-        $legacyMigrations = array_diff($pluginMigrations, [$policyMigration, $purchasePolicyMigration, $retirement]);
-        $purchaseMigrations = array_filter($pluginMigrations, fn (string $path) =>
+        $legacyMigrations = array_filter($pluginMigrations, fn (string $path) =>
+            basename($path) <= '2026_03_20_000003_scope_reserved_ports_to_normal_node_templates.php'
+        );
+        $purchaseMigrations = array_filter($legacyMigrations, fn (string $path) =>
             str_contains(basename($path), 'ip_commerce') || str_contains(basename($path), 'guard_paid_ip_purchases')
         );
         $migrator = app('migrator');
@@ -75,6 +74,13 @@ class DedicatedIpPluginUpgradeTest extends TestCase
         ];
         DB::table('migrations')->whereIn('migration', $migrations)->delete();
         $migrator->run(array_map(fn ($migration) => database_path("migrations/$migration.php"), $migrations));
+        $migrator->run(array_filter($pluginMigrations, fn (string $path) => basename($path) < '2026_12_28'));
+
+        $lifecycle = '2026_12_28_000001_update_ip_fulfillment_lifecycle';
+        DB::table('migrations')->where('migration', $lifecycle)->delete();
+        $migrator->run([database_path("migrations/$lifecycle.php")]);
+        $this->assertTrue(Schema::hasColumn('v2_order', 'ip_fulfillment_snapshotted'));
+        $this->assertTrue(Schema::hasColumn('ip_requests', 'required_until'));
 
         $this->assertDatabaseCount('v2_plugins', 1);
         $plugin = Plugin::where('code', 'ip_exits')->sole();
@@ -111,7 +117,9 @@ class DedicatedIpPluginUpgradeTest extends TestCase
         $upgrade = "$path/2026_12_07_000002_move_procurement_into_ip_policies.php";
         $retirement = "$path/2026_12_07_000003_retire_legacy_ip_configuration.php";
         $migrator = app('migrator');
-        $migrator->run(array_diff(glob("$path/*.php"), [$upgrade, $retirement]));
+        $migrator->run(array_filter(glob("$path/*.php"), fn (string $file) =>
+            basename($file) <= '2026_12_07_000001_create_ip_fulfillment_policies.php'
+        ));
         Plugin::create([
             'code' => 'ip_exits', 'name' => 'IP 管理', 'version' => '0.5.0', 'is_enabled' => true,
             'config' => '{"provider_id":"supplier","product":"broadcast","business":"website"}',

@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Plugin\IpExits\Models\FulfillmentPolicy;
 use Plugin\IpExits\Services\FulfillmentService;
+use Plugin\IpExits\Services\ProcurementService;
 
 class FulfillmentController extends Controller
 {
@@ -27,6 +28,12 @@ class FulfillmentController extends Controller
                 'status' => $job->status, 'error' => $job->last_error, 'ended_at' => $job->updated_at,
                 'retried_at' => now()->toDateTimeString(), 'operator_id' => request()->user()?->id,
             ];
+            $requestId = DB::table('ip_requests')->where('order_id', $job->order_id)->value('id');
+            $procurement = app(ProcurementService::class);
+            $attempt = $requestId ? $procurement->latestAttempt($requestId) : null;
+            if ($attempt && $procurement->canRetry($attempt)) {
+                $meta['purchase_retry_id'] = $attempt->id;
+            }
             DB::table('ip_fulfillment_jobs')->where('id', $jobId)->update([
                 'status' => 'pending', 'last_error' => null, 'updated_at' => now(),
                 'meta' => json_encode($meta, JSON_THROW_ON_ERROR),
@@ -45,6 +52,7 @@ class FulfillmentController extends Controller
                 ->join('ip_fulfillment_policies as policy', 'policy.id', '=', 'request.policy_id')
                 ->where('request.order_id', $job->order_id)
                 ->where(fn ($query) => $query->whereNotNull('request.resource_id')
+                    ->orWhereNotNull('request.renewal_resource_id')
                     ->orWhere('request.source', FulfillmentPolicy::RANDOM_INVENTORY)
                     ->orWhere(fn ($legacy) => $legacy->whereNull('request.source')
                         ->where('policy.source', FulfillmentPolicy::RANDOM_INVENTORY)))->exists()) {

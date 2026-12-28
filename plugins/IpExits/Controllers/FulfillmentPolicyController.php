@@ -13,7 +13,7 @@ class FulfillmentPolicyController extends Controller
 {
     public function index()
     {
-        return $this->success(FulfillmentPolicy::orderBy('name')->get(['id', 'name', 'mode']));
+        return $this->success(FulfillmentPolicy::orderBy('name')->get(['id', 'name', 'mode', 'source']));
     }
 
     public function save(Request $request)

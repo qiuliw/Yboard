@@ -21,6 +21,7 @@ use Plugin\IpExits\Models\FulfillmentPolicy;
 use Plugin\IpExits\Models\PlanOption;
 use Plugin\IpExits\Services\FulfillmentService;
 use Plugin\IpExits\Services\ProcurementService;
+use Plugin\IpExits\Services\WanzihkRequestException;
 use Tests\TestCase;
 
 class DedicatedIpFulfillmentTest extends TestCase
@@ -34,6 +35,7 @@ class DedicatedIpFulfillmentTest extends TestCase
             'existing node on the same machine' => [true, false],
             'manual policy' => [false, true],
             'successful purchase with unavailable credit lookup' => [false, false, true],
+            'explicit retry after insufficient credit' => [false, false, false, true],
         ];
     }
 
@@ -42,6 +44,7 @@ class DedicatedIpFulfillmentTest extends TestCase
         bool $hasMachine,
         bool $manual,
         bool $creditUnavailable = false,
+        bool $retryCreditFailure = false,
     ): void
     {
         config(['app.key' => 'base64:' . base64_encode(random_bytes(32))]);
@@ -63,6 +66,7 @@ class DedicatedIpFulfillmentTest extends TestCase
         app(PluginManager::class)->initializeEnabledPlugins();
 
         $buyer = $this->user();
+        $buyer->update(['expired_at' => null]);
         $other = $this->user();
         $plan = Plan::create([
             'name' => 'Dedicated', 'transfer_enable' => 10, 'show' => true, 'sell' => true, 'capacity_limit' => null,
@@ -73,7 +77,7 @@ class DedicatedIpFulfillmentTest extends TestCase
             'prices' => [Plan::PERIOD_MONTHLY => 10],
         ]);
 
-        $machine = ServerMachine::create([
+        $machine = ServerMachine::forceCreate([
             'name' => 'Test machine', 'token' => Str::random(32), 'is_active' => true,
             'ip_ingress' => [
                 'type' => 'trojan', 'host' => 'entrance.example.com',
@@ -111,26 +115,36 @@ class DedicatedIpFulfillmentTest extends TestCase
                 'order_id' => $order->id, 'status' => 'awaiting_payment', 'ingress_port' => 18511,
             ]);
         }
-        $this->assertDatabaseMissing('ip_requests', ['order_id' => $order->id]);
+        $this->assertDatabaseHas('ip_requests', ['order_id' => $order->id, 'status' => 'awaiting_payment',
+            'provider_id' => $providerId, 'ingress_machine_id' => $machine->id]);
         Http::assertNothingSent();
 
         $regularOrder = $this->createOrder($other, $regular, 'month_price');
+        PlanOption::create(['plan_id' => $regular->id, 'fulfillment_policy_id' => $policy->id]);
         $this->payOrder($other, $regularOrder);
         $this->assertDatabaseMissing('ip_fulfillment_jobs', ['order_id' => $regularOrder->id]);
 
+        $before = ['Code' => 1000, 'Data' => ['Limit' => 4, 'Used' => 56]];
+        $credits = Http::sequence()->push($before);
+        $purchases = Http::sequence();
+        if ($retryCreditFailure) {
+            $credits->push($before)->push($before);
+            $purchases->push(['Code' => WanzihkRequestException::INSUFFICIENT_CREDIT]);
+        }
         Http::fake([
-            'https://api.wanzihk.com/api/N1/OpenApiCredit' => Http::sequence()
-                ->push(['Code' => 1000, 'Data' => ['Limit' => 4, 'Used' => 56]])
+            'https://api.wanzihk.com/api/N1/OpenApiCredit' => $credits
                 ->push(['Code' => 1000, 'Data' => ['Limit' => 1.5, 'Used' => 58.5]], $creditUnavailable ? 503 : 200),
-            'https://api.wanzihk.com/api/N1/OpenApiPurchase' => Http::response([
+            'https://api.wanzihk.com/api/N1/OpenApiPurchase' => $purchases->push([
                 'Code' => 1000, 'NodeInfos' => [[
                     'proxy_id' => 101, 'proxy_address' => '192.0.2.10', 'port' => 1080,
-                    'username' => 'fixture', 'password' => 'fixture', 'country_code' => 'US',
-                    'city_name' => 'Seattle', 'proxy_status' => 1, 'expired_at_unix' => now()->addDays(30)->timestamp,
+                    'username' => 'fixture', 'password' => 'fixture', 'country_code' => 'US', 'city_name' => 'Seattle', 'proxy_status' => 1, 'expired_at_unix' => now()->addDays(45)->timestamp,
                 ]],
             ]),
         ]);
 
+        // The offer can change before payment without changing what this customer bought.
+        $policy->update(['provider_id' => $otherProviderId, 'city' => 'Chicago', 'days' => 45]);
+        PlanOption::whereKey($plan->id)->delete();
         $this->payOrder($buyer, $order);
         Http::assertNothingSent();
         $this->assertDatabaseHas('ip_fulfillment_jobs', ['order_id' => $order->id, 'status' => 'pending']);
@@ -141,8 +155,14 @@ class DedicatedIpFulfillmentTest extends TestCase
         ]);
 
         $service = app(FulfillmentService::class);
-        $policy->update(['provider_id' => $otherProviderId, 'city' => 'Chicago', 'days' => 45]);
-        PlanOption::whereKey($plan->id)->delete();
+        if ($retryCreditFailure) {
+            $service->sweep();
+            $service->sweep();
+            Http::assertSentCount(3);
+            $jobId = DB::table('ip_fulfillment_jobs')->where('order_id', $order->id)->value('id');
+            $this->assertDatabaseHas('ip_fulfillment_jobs', ['id' => $jobId, 'status' => 'failed']);
+            $this->assertSame(200, app(FulfillmentController::class)->retry($jobId)->getStatusCode());
+        }
         if ($manual) {
             $service->sweep();
             $jobId = DB::table('ip_fulfillment_jobs')->where('order_id', $order->id)->value('id');
@@ -156,9 +176,10 @@ class DedicatedIpFulfillmentTest extends TestCase
             $service->sweep();
         }
         $service->sweep();
-        $this->assertDatabaseCount('ip_jobs', 1);
-        $this->assertDatabaseHas('ip_jobs', ['provider_id' => $providerId, 'status' => 'succeeded']);
-        $operation = json_decode(DB::table('ip_jobs')->value('operation'), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertDatabaseCount('ip_jobs', $retryCreditFailure ? 2 : 1);
+        $this->assertDatabaseHas('ip_jobs', ['provider_id' => $providerId, 'status' => 'succeeded',
+            'attempt' => $retryCreditFailure ? 2 : 1]);
+        $operation = json_decode(DB::table('ip_jobs')->where('status', 'succeeded')->value('operation'), true, flags: JSON_THROW_ON_ERROR);
         $this->assertSame('broadcast', $operation['product']);
         $this->assertSame('policy-use', $operation['business']);
         $snapshots = $operation['channel_metadata']['credit_snapshots'];
@@ -170,11 +191,15 @@ class DedicatedIpFulfillmentTest extends TestCase
         $this->assertNotEmpty($snapshots['after']['captured_at']);
         $requests = app(AdminPageController::class)->data()->getData(true)['data']['requests'];
         $this->assertSame($snapshots, collect($requests)->firstWhere('trade_no', $order->trade_no)['purchase']['channel_metadata']['credit_snapshots']);
-        Http::assertSentCount(3);
+        if ($retryCreditFailure) {
+            $this->assertSame(WanzihkRequestException::INSUFFICIENT_CREDIT,
+                collect($requests)->firstWhere('trade_no', $order->trade_no)['purchase']['previous_attempts'][0]['failure']['vendor_code']);
+        }
+        Http::assertSentCount($retryCreditFailure ? 6 : 3);
         Http::assertSent(fn ($request) => str_ends_with($request->url(), '/OpenApiPurchase')
             && $request['UserId'] === 'fixture'
             && $request['city_name'] === 'Seattle'
-            && $request['TimePeriod'] === 12
+            && $request['TimePeriod'] >= 28 && $request['TimePeriod'] <= 31
             && $request['proxies_type'] === 'Broadcast'
             && $request['purpose_web'] === 'policy-use');
         $this->assertDatabaseHas('ip_fulfillment_jobs', ['order_id' => $order->id, 'status' => 'completed']);
@@ -206,7 +231,7 @@ class DedicatedIpFulfillmentTest extends TestCase
         $resetOrder = $this->createOrder($buyer->refresh(), $plan, 'reset_price');
         $this->payOrder($buyer, $resetOrder);
         $this->assertDatabaseMissing('ip_fulfillment_jobs', ['order_id' => $resetOrder->id]);
-        Http::assertSentCount(3);
+        Http::assertSentCount($retryCreditFailure ? 6 : 3);
 
         DB::table('ip_exit_links')->update(['expires_at' => now()->subMinute()]);
         $this->assertEmpty(\App\Services\ServerService::getAvailableUsers($owned));

@@ -26,7 +26,7 @@ class AdminPageController extends Controller
         $providers = DB::table('ip_providers')->orderBy('name')->get(['id', 'name', 'kind', 'user_id', 'enabled']);
         $providerTypes = ProcurementService::PROVIDER_TYPES;
         $requests = DB::table('ip_requests')->orderByDesc('created_at')->limit(50)
-            ->get(['id', 'trade_no', 'user_id', 'policy_id', 'source', 'egress_machine_id', 'provider_id', 'country', 'city', 'days', 'product', 'business', 'status', 'resource_id', 'created_at']);
+            ->get(['id', 'trade_no', 'user_id', 'policy_id', 'source', 'egress_machine_id', 'fulfillment_mode', 'required_until', 'renewal_resource_id', 'provider_id', 'country', 'city', 'days', 'product', 'business', 'status', 'resource_id', 'created_at']);
         $inventory = DB::table('ip_resources as resource')
             ->leftJoin('ip_exit_links as link', 'link.resource_id', '=', 'resource.id')
             ->leftJoin('v2_server as node', 'node.id', '=', 'link.node_id')
@@ -62,18 +62,29 @@ class AdminPageController extends Controller
             ->leftJoin('v2_order as panel_order', 'panel_order.id', '=', 'job.order_id')
             ->orderByDesc('job.created_at')->limit(100)
             ->get(['job.id', 'job.order_id', 'panel_order.trade_no', 'job.status', 'job.last_error', 'job.meta', 'job.updated_at',
-                'plan.name as plan_name', 'request.resource_id', 'request.policy_id', 'request.source', 'request.id as request_id',
+                'plan.name as plan_name', 'request.resource_id', 'request.policy_id', 'request.source', 'request.renewal_resource_id', 'request.id as request_id',
                 'selected.public_ip as allocated_ip']);
         $requestIds = $requests->pluck('id')->merge($jobs->pluck('request_id')->filter())->unique();
+        $procurement = app(ProcurementService::class);
         $purchaseJobs = DB::table('ip_jobs')->whereIn('request_id', $requestIds)
-            ->orderByDesc('created_at')->get(['request_id', 'status', 'provider_id', 'operation', 'result'])->unique('request_id')->keyBy('request_id');
-        foreach ($purchaseJobs as $purchase) {
-            $operation = json_decode($purchase->operation ?? '{}', true);
-            $purchase->channel_metadata = $operation['channel_metadata'] ?? null;
-            $purchase->failure = $this->purchaseFailure($purchase);
-            $purchase->status = $this->purchaseStatus($purchase->status, $purchase->failure);
-            unset($purchase->operation, $purchase->result);
-        }
+            ->orderByDesc('attempt')->latest('created_at')->orderByDesc('id')
+            ->get(['id', 'request_id', 'status', 'provider_id', 'operation', 'result', 'created_at', 'attempt'])
+            ->groupBy('request_id')->map(function ($attempts) use ($procurement) {
+                $latest = $attempts->first();
+                $latest->retryable = $procurement->canRetry($latest);
+                $operation = json_decode($latest->operation ?? '{}', true);
+                $latest->channel_metadata = $operation['channel_metadata'] ?? null;
+                $latest->failure = $this->purchaseFailure($latest);
+                $latest->status = $this->purchaseStatus($latest->status, $latest->failure);
+                $latest->previous_attempts = $attempts->slice(1)->map(function ($attempt) {
+                    $failure = $this->purchaseFailure($attempt);
+                    return ['attempt' => $attempt->attempt, 'status' => $this->purchaseStatus($attempt->status, $failure),
+                        'failure' => $failure, 'created_at' => $attempt->created_at];
+                })->values();
+                unset($latest->operation, $latest->result);
+
+                return $latest;
+            });
         $policyById = $policies->keyBy('id');
         foreach ($jobs as $job) {
             $job->purchase_failure = $purchaseJobs->get($job->request_id)?->failure;
@@ -93,8 +104,9 @@ class AdminPageController extends Controller
             $request->purchase_city = $settings['city'];
             $request->purchase_country = $settings['country'];
             $request->purchase_days = $settings['days'];
-            $request->can_purchase = $policy && $request->source !== FulfillmentPolicy::RANDOM_INVENTORY
-                && !$request->purchase && !$request->resource_id
+            $request->can_purchase = ($policy || $request->fulfillment_mode)
+                && $request->source !== FulfillmentPolicy::RANDOM_INVENTORY
+                && (!$request->purchase || $request->purchase->retryable) && !$request->resource_id && !$request->renewal_resource_id
                 && in_array($request->status, ['paid', 'fulfilling'], true)
                 && $provider?->enabled && isset($providerTypes[$provider->kind])
                 && $settings['city'] && $settings['days'] && $settings['product'] && $settings['business'];
