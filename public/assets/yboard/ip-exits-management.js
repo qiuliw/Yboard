@@ -3,11 +3,13 @@
   const sections = {
     policies: '履约策略',
     machines: '接入服务器',
+    egressMachines: '出口机器',
     providers: '供应商',
     requests: '采购申请',
     inventory: '库存',
     jobs: '履约任务',
   };
+  const egressActions = {probe: '连通性检查', reload: '重载 sing-box', enable: '启用出口', disable: '停用出口'};
   const modes = {
     manual: '手动开通',
     automatic: '自动采购并开通',
@@ -32,6 +34,7 @@
     shared: '已加入共享池',
     bound: '已分配独享',
     reserved: '已预留',
+    unavailable: '不可用',
   };
   const region = item => [item.country, item.city].filter(Boolean).join(' ') || '—';
   const requestNumber = item => item.inventory_purchase
@@ -105,6 +108,52 @@
           title: '删除策略', description: `确定删除「${item.name}」吗？`, success: '策略已删除',
           path: endpoint('/policies', item.id), method: 'DELETE', destructive: true, submitLabel: '删除',
         };
+      case 'egress-deploy':
+        return {
+          title: '部署出口代理', method: 'POST', path: '/egress-machines', submitLabel: '部署代理', success: '代理已安装，等待心跳',
+          description: '接管运行中的自营 sing-box。安装时保留现有监听和共享线路。',
+          columns: 2,
+          fields: [
+            {name: 'name', label: '机器名称', required: true},
+            {name: 'host', label: 'SSH 公网 IPv4', required: true},
+            {name: 'ssh_port', label: 'SSH 端口', type: 'number', min: 1, max: 65535, required: true},
+            {name: 'fingerprint', label: 'ED25519 主机指纹', placeholder: 'SHA256:…', required: true, fullWidth: true},
+            {name: 'password', label: 'root SSH 密码', type: 'password', required: true, fullWidth: true,
+              hint: '密码仅用于本次部署。'},
+          ],
+          values: {name: item?.name ?? '', host: item?.host ?? '', ssh_port: item?.ssh_port ?? '22', fingerprint: '', password: ''},
+          payload: values => ({...values, ssh_port: Number(values.ssh_port)}),
+        };
+      case 'egress-probe':
+      case 'egress-reload':
+      case 'egress-enable':
+      case 'egress-disable': {
+        const action = type.slice('egress-'.length);
+        const configuring = action === 'enable' || action === 'disable';
+        const listeners = item.agent?.listeners ?? [];
+        const addresses = item.agent?.addresses ?? [];
+        const candidates = action === 'enable' ? addresses.filter(ip => !listeners.includes(ip))
+          : item.inventory.filter(ip => listeners.includes(ip.public_ip) && ['available', 'unavailable', 'expired'].includes(ip.status)).map(ip => ip.public_ip);
+        return {
+          title: egressActions[action], description: item.name,
+          method: 'POST', path: endpoint('/egress-machines', item.id, '/tasks'),
+          submitLabel: '提交任务', success: '出口任务已提交', destructive: action === 'disable',
+          fields: [
+            ...(configuring ? [{name: 'ip', label: '出口 IP', options: candidates.map(ip => [ip, ip]), required: true, placeholder: '选择已配置的地址',
+              hint: candidates.length === 0 ? '没有符合条件的地址。' : undefined}] : []),
+            ...(action === 'enable' ? [
+              {name: 'country', label: '国家代码', required: true, placeholder: 'US', maxLength: 2},
+              {name: 'expires_at', label: '库存有效期（面板时间）', type: 'datetime-local', required: true},
+            ] : []),
+          ],
+          values: {ip: '', country: '', expires_at: ''},
+          payload: values => action === 'enable' ? {action, ip: values.ip, country: values.country.toUpperCase(),
+            expires_at: values.expires_at.replace('T', ' ') + ':00'}
+            : action === 'disable' ? {action, ip: values.ip} : {action},
+        };
+      }
+      case 'egress-status':
+        return {egressDetails: true, title: '出口机器状态', description: item.name, machineId: item.id};
       case 'provider': {
         const kinds = Object.entries(data.providerTypes);
         return {
@@ -348,6 +397,26 @@
     );
   }
 
+  function EgressDetails({react, ui, dialog, machine, onClose}) {
+    const h = react.createElement;
+    return h(ui.Dialog, {open: true, onOpenChange: opened => { if (!opened) onClose(); }},
+      h(ui.DialogPanel, {title: dialog.title, description: dialog.description, showFooter: false},
+        h('div', {className: 'space-y-4 text-sm'},
+          h('div', null, h('h3', {className: 'font-medium'}, '已监听出口'),
+            h('p', {className: 'text-muted-foreground'}, (machine?.agent?.listeners ?? []).join('、') || '暂无')),
+          h('div', null, h('h3', {className: 'font-medium'}, '最近任务'),
+            machine?.tasks?.length ? h('ul', {className: 'divide-y'}, machine.tasks.map(task => h('li',
+              {key: task.id, className: 'space-y-1 py-2'},
+              h('div', {className: 'flex items-center justify-between gap-2'},
+                h('span', null, egressActions[task.action]),
+                h(ui.Badge, {variant: task.status === 'failed' ? 'destructive' : 'secondary'}, states[task.status])),
+              h('p', {className: 'text-muted-foreground'}, task.updated_at),
+              task.result.error ? h('p', {className: 'text-destructive'}, task.result.error) : null,
+              ...Object.entries(task.result.checks ?? {}).map(([ip, check]) =>
+                h('p', {key: ip}, ip + ' · ' + (check.ok ? '出网通过' : '出网失败'))))))
+              : h('p', {className: 'text-muted-foreground'}, '暂无任务')))));
+  }
+
   function describeTable(tab, data, open, run, {edit, remove, more, menu, badge, details}) {
     const cell = (name, get, filter = get) => ({name, get, filter});
     const actions = get => ({name: '操作', get, actions: true});
@@ -372,6 +441,27 @@
               edit(() => open('policy', item)),
               remove(() => open('delete-policy', item), Number(item.plan_options_count) > 0 ? '策略仍绑定套餐' : undefined),
             ]),
+          ],
+        };
+      case 'egressMachines':
+        return {
+          add: '部署出口代理', editor: 'egress-deploy',
+          columns: [
+            cell('机器', item => item.name),
+            cell('管理 IP', item => item.host),
+            cell('代理状态', item => badge(item.online ? '在线' : item.setup_status === 'failed' ? '安装失败' : '等待心跳')),
+            cell('sing-box', item => item.agent?.service_active === undefined ? '—' : item.agent.service_active ? '运行中' : '已停止'),
+            cell('监听', item => details(String(item.agent?.listeners?.length ?? 0), () => open('egress-status', item)),
+              item => (item.agent?.listeners ?? []).join(' ')),
+            cell('最近心跳', item => item.last_seen_at ?? '—'),
+            actions(item => menu([
+              {label: '查看状态和任务', onSelect: () => open('egress-status', item), opensDialog: true},
+              ...Object.entries(egressActions).map(([action, label]) => ({
+                label, onSelect: () => open('egress-' + action, item), opensDialog: true,
+                disabled: !item.online || item.tasks.some(task => task.status === 'pending'),
+              })),
+              ...(item.online ? [] : [{label: '重新部署代理', onSelect: () => open('egress-deploy', item), opensDialog: true}]),
+            ])),
           ],
         };
       case 'providers':
@@ -628,6 +718,12 @@
       };
     }, [refresh]);
 
+    react.useEffect(() => {
+      if (tab !== 'egressMachines') return;
+      const timer = setInterval(() => { if (!mutation.current) refresh(); }, 12000);
+      return () => clearInterval(timer);
+    }, [tab, refresh]);
+
     function open(type, item) {
       setDialogError('');
       setDialog(describeDialog(type, item, data));
@@ -678,7 +774,9 @@
           )
         ),
       ) : loading ? h('div', {role: 'status', className: 'rounded-md border p-6 text-sm text-muted-foreground'}, '正在加载…') : null,
-      dialog?.purchaseDetails ? h(PurchaseDetails, {react, ui, dialog, onClose: close})
+      dialog?.egressDetails ? h(EgressDetails, {react, ui, dialog, onClose: close,
+        machine: data.egressMachines.find(item => item.id === dialog.machineId)})
+        : dialog?.purchaseDetails ? h(PurchaseDetails, {react, ui, dialog, onClose: close})
         : dialog?.allocationDetails ? h(AllocationDetails, {react, ui, dialog, onClose: close}) : dialog ? h(Editor, {
         react, ui, dialog, busy, error: dialogError, onClose: close,
         onSave: body => run(dialog.path, dialog.method ?? 'PUT', body, dialog.success),

@@ -11,7 +11,6 @@
     ],
     "license": "MIT",
     "require": {
-        "php": "^8.2",
         "bacon/bacon-qr-code": "^2.0",
         "doctrine/dbal": "^4.0",
         "google/cloud-storage": "^1.35",
@@ -25,7 +24,9 @@
         "laravel/tinker": "^2.10",
         "linfo/linfo": "^4.0",
         "paragonie/sodium_compat": "^1.20",
+        "php": "^8.2",
         "php-curl-class/php-curl-class": "^8.6",
+        "phpseclib/phpseclib": "^3.0",
         "spatie/db-dumper": "^3.4",
         "stripe/stripe-php": "^7.36.1",
         "symfony/http-client": "^7.0",
