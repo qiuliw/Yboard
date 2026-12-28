@@ -12,9 +12,11 @@ class FulfillmentPolicy extends Model
 {
     public const MANUAL = 'manual';
     public const AUTOMATIC = 'automatic';
+    public const PROCUREMENT = 'procurement';
+    public const RANDOM_INVENTORY = 'random_inventory';
 
     protected $table = 'ip_fulfillment_policies';
-    protected $fillable = ['name', 'machine_id', 'mode', 'provider_id', 'country', 'city', 'days', 'product', 'business'];
+    protected $fillable = ['name', 'machine_id', 'mode', 'source', 'egress_machine_id', 'provider_id', 'country', 'city', 'days', 'product', 'business'];
     protected $casts = ['machine_id' => 'integer', 'days' => 'integer'];
 
     public function purchaseSettings(): array

@@ -12,6 +12,7 @@ use Plugin\IpExits\Controllers\ProcurementController;
 Route::prefix('api/v1/ip-exits')->middleware(['admin', 'log'])->group(function () {
     Route::get('/admin-data', [AdminPageController::class, 'data']);
     Route::post('/egress-machines', [EgressMachineController::class, 'deploy'])->middleware('throttle:8,1');
+    Route::get('/egress-machines/{machineId}/tasks', [EgressMachineController::class, 'tasks'])->whereUuid('machineId');
     Route::post('/egress-machines/{machineId}/tasks', [EgressMachineController::class, 'queue'])->whereUuid('machineId');
     Route::put('/machines/{machineId}/ingress', [IngressServerController::class, 'save'])->whereNumber('machineId');
     Route::get('/policies', [FulfillmentPolicyController::class, 'index']);

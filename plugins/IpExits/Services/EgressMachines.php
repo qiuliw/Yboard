@@ -9,6 +9,8 @@ use RuntimeException;
 
 class EgressMachines
 {
+    public const MAX_ADDRESSES = 512;
+
     public function __construct(private EgressAgentInstaller $installer) {}
 
     public function deploy(array $values): string
@@ -86,6 +88,23 @@ class EgressMachines
             })->all();
     }
 
+    public function tasks(string $machineId, int $page): array
+    {
+        abort_unless(DB::table('ip_exit_machines')->where('id', $machineId)->exists(), 404);
+        $tasks = DB::table('ip_exit_machine_tasks')->where('machine_id', $machineId)
+            ->latest('created_at')->orderByDesc('id')
+            ->paginate(12, ['id', 'action', 'status', 'result', 'created_at', 'updated_at'], 'page', $page);
+
+        return [
+            'items' => $tasks->getCollection()->map(function ($task) {
+                $task->result = json_decode($task->result ?? '{}', true);
+                return $task;
+            }),
+            'page' => $tasks->currentPage(),
+            'pages' => $tasks->lastPage(),
+        ];
+    }
+
     public function queue(string $machineId, string $action, array $options): string
     {
         return DB::transaction(function () use ($machineId, $action, $options) {
@@ -97,13 +116,21 @@ class EgressMachines
                 throw new RuntimeException('该出口机已有任务正在执行。');
             }
 
-            $payload = in_array($action, ['enable', 'disable'], true)
-                ? $this->prepareInventory($machine, $action, $options)
-                : null;
+            $payload = match ($action) {
+                'enable', 'disable' => $this->prepareInventory($machine, $action, $options),
+                'enable_range' => ['resources' => $this->prepareRange($machine, $options)],
+                default => null,
+            };
             $id = (string) Str::uuid();
+            $audit = [
+                'target' => array_intersect_key($options, array_flip(['ip', 'ranges', 'country', 'expires_at'])),
+                'count' => count($payload['resources'] ?? ($payload ? [$payload] : [])),
+                'operator_id' => $options['operator_id'] ?? null,
+            ];
             DB::table('ip_exit_machine_tasks')->insert([
                 'id' => $id, 'machine_id' => $machineId, 'action' => $action, 'status' => 'pending',
                 'payload' => $payload ? Crypt::encryptString(json_encode($payload, JSON_THROW_ON_ERROR)) : null,
+                'result' => json_encode($audit, JSON_THROW_ON_ERROR),
                 'created_at' => now(), 'updated_at' => now(),
             ]);
             return $id;
@@ -130,8 +157,47 @@ class EgressMachines
                 $this->complete($task, $payload, $result, $data['status']['listeners']);
                 return null;
             }
-            return ['id' => $task->id, 'action' => $task->action, 'endpoint' => $payload['endpoint'] ?? null];
+            $next = ['id' => $task->id, 'action' => $task->action, 'endpoint' => $payload['endpoint'] ?? null];
+            if (isset($payload['resources'])) {
+                $next['endpoints'] = array_column($payload['resources'], 'endpoint');
+            }
+            return $next;
         });
+    }
+
+    private function prepareRange(object $machine, array $options): array
+    {
+        $addresses = [];
+        foreach (preg_split('/[,\r\n]+/', trim($options['ranges']), -1, PREG_SPLIT_NO_EMPTY) as $entry) {
+            $parts = preg_split('/\s*[-–—]\s*/u', trim($entry));
+            if (count($parts) > 2 || array_filter($parts, static fn ($part) =>
+                !filter_var($part, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 | FILTER_FLAG_GLOBAL_RANGE))) {
+                throw new RuntimeException('请输入公网 IPv4 地址或起止地址号段。');
+            }
+            $start = ip2long($parts[0]);
+            $end = ip2long($parts[1] ?? $parts[0]);
+            if ($end < $start || $end - $start >= self::MAX_ADDRESSES) {
+                throw new RuntimeException('号段有误，单次最多导入 ' . self::MAX_ADDRESSES . ' 个地址。');
+            }
+            for ($ip = $start; $ip <= $end; $ip++) {
+                $addresses[$ip] = long2ip($ip);
+            }
+            if (count($addresses) > self::MAX_ADDRESSES) {
+                throw new RuntimeException('单次最多导入 ' . self::MAX_ADDRESSES . ' 个地址。');
+            }
+        }
+
+        $agent = json_decode($machine->agent_status ?? '{}', true);
+        $missing = array_diff($addresses, $agent['addresses'] ?? []);
+        if (!$addresses || $missing) {
+            throw new RuntimeException($missing ? reset($missing) . ' 尚未配置在这台出口机的网卡上。' : '请输入要导入的 IP。');
+        }
+        if (count(array_unique(array_merge($agent['listeners'] ?? [], $addresses))) > self::MAX_ADDRESSES) {
+            throw new RuntimeException('这台机器的出口数量已达到上限。');
+        }
+
+        return array_values(array_map(fn ($ip) =>
+            $this->prepareInventory($machine, 'enable', ['ip' => $ip] + $options), $addresses));
     }
 
     private function prepareInventory(object $machine, string $action, array $options): array
@@ -181,23 +247,36 @@ class EgressMachines
 
     private function complete(object $task, ?array $payload, array $result, array $listeners): void
     {
-        $ok = $result['ok'] && !in_array(false, array_column($result['checks'] ?? [], 'ok'), true);
-        if ($payload) {
-            $ip = $payload['endpoint']['host'];
-            $enable = $task->action === 'enable';
-            $ok = $ok && ($enable ? ($result['checks'][$ip]['ok'] ?? false) : !in_array($ip, $listeners, true));
-            $fields = ['status' => $payload['old_status'], 'updated_at' => now()];
+        $resources = $payload['resources'] ?? ($payload ? [$payload] : []);
+        $enable = $task->action !== 'disable';
+        $verified = !$resources && $result['ok'] && !in_array(false, array_column($result['checks'] ?? [], 'ok'), true);
+        $passed = 0;
+        foreach ($resources as $resource) {
+            $ip = $resource['endpoint']['host'];
+            $ok = $result['ok'] && ($enable
+                ? ($result['checks'][$ip]['ok'] ?? false) && in_array($ip, $listeners, true)
+                : !in_array($ip, $listeners, true));
+            $fields = ['status' => $resource['old_status'], 'updated_at' => now()];
             if ($ok && $enable) {
-                $fields = array_replace($fields, ['status' => 'available', 'country' => $payload['country'],
-                    'expires_at' => $payload['expires_at']]);
+                $fields = array_replace($fields, ['status' => 'available', 'country' => $resource['country'],
+                    'expires_at' => $resource['expires_at']]);
             } elseif ($ok) {
                 $fields['status'] = 'unavailable';
+            } elseif ($task->action === 'enable_range' && $result['ok']) {
+                $fields['status'] = 'unavailable';
             }
-            DB::table('ip_resources')->where('id', $payload['resource_id'])->where('status', 'reserved')->update($fields);
+            $passed += (int) $ok;
+            DB::table('ip_resources')->where('id', $resource['resource_id'])->where('status', 'reserved')->update($fields);
         }
+        $status = match (true) {
+            $verified || ($resources && $passed === count($resources)) => 'completed',
+            $passed > 0 => 'partial',
+            default => 'failed',
+        };
         DB::table('ip_exit_machine_tasks')->where('id', $task->id)->update([
-            'status' => $ok ? 'completed' : 'failed', 'payload' => null,
-            'result' => json_encode($result, JSON_THROW_ON_ERROR), 'updated_at' => now(),
+            'status' => $status, 'payload' => null,
+            'result' => json_encode(json_decode($task->result ?? '{}', true) + $result, JSON_THROW_ON_ERROR),
+            'updated_at' => now(),
         ]);
     }
 

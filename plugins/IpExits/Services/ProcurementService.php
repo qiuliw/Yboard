@@ -47,6 +47,9 @@ class ProcurementService
             if (!$policy) {
                 throw new \RuntimeException('订单未关联履约策略');
             }
+            if (($request->source ?? $policy->source) === FulfillmentPolicy::RANDOM_INVENTORY) {
+                throw new \RuntimeException('该履约策略使用库存随机分配。');
+            }
             $purchase = self::settingsFor($request, $policy);
             if (!$purchase['provider_id'] || !in_array($purchase['product'], ['native', 'broadcast'], true)
                 || trim((string) $purchase['business']) === '' || trim((string) $purchase['city']) === '' || !$purchase['days']) {

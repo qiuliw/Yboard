@@ -62,7 +62,10 @@ class EgressAgentInstaller
                 'username' => $user['username'], 'password' => $user['password'],
             ];
         }
-        if (!$endpoints || count($endpoints) > 32 || ($config['route']['rules'][0]['invert'] ?? false) !== true) {
+        if (!isset($config['inbounds']) || count($endpoints) > EgressMachines::MAX_ADDRESSES
+            || ($config['route']['rules'][0]['invert'] ?? false) !== true
+            || empty($config['route']['rules'][0]['source_ip_cidr'])
+            || end($config['route']['rules']) !== ['action' => 'reject']) {
             throw new RuntimeException('缺少可接管的 SOCKS5 出口或来源访问限制。');
         }
 
