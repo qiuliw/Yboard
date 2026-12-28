@@ -154,12 +154,23 @@ def restore():
     recovery.unlink()
 
 
-def apply(action, endpoints, selected=None):
+def probe_with_retry(config, selected=None):
+    checks = probe(config, selected)
+    for _ in range(2):
+        pending = {ip for ip, check in checks.items() if not check["ok"]}
+        if not pending:
+            break
+        time.sleep(1)
+        checks.update(probe(config, pending))
+    return checks
+
+
+def apply(action, endpoints, selected=None, allow_partial=False):
     config = read(CONFIG)
     addresses = set(local_addresses())
     changed = [build_change(config, action, endpoint, addresses) for endpoint in endpoints]
     if not any(changed):
-        return {"checks": probe(config, selected), "changed": False}
+        return {"checks": probe_with_retry(config, selected), "changed": False}
 
     new_config = json.dumps(config, indent=2).encode()
     new_firewall = firewall(config, addresses)
@@ -176,12 +187,10 @@ def apply(action, endpoints, selected=None):
         run("/usr/sbin/nft", "-f", str(FIREWALL))
         replace(CONFIG, new_config)
         run("systemctl", "reload", UNIT)
-        for _ in range(3):
-            checks = probe(config, selected)
-            if all(item["ok"] for item in checks.values()):
-                break
-            time.sleep(1)
-        else:
+        checks = probe_with_retry(config, selected)
+        if not all(item["ok"] for item in checks.values()) and (
+            not allow_partial or not any(item["ok"] for item in checks.values())
+        ):
             raise ValueError("出口回测失败，已恢复上一版配置")
     except Exception:
         restore()
@@ -204,7 +213,7 @@ def execute(task):
         return apply(action, [endpoint], selected)
     if action == "enable_range":
         endpoints = task["endpoints"]
-        return apply("enable", endpoints, {endpoint["host"] for endpoint in endpoints})
+        return apply("enable", endpoints, {endpoint["host"] for endpoint in endpoints}, allow_partial=True)
     raise ValueError("不支持该任务类型")
 
 
@@ -234,6 +243,7 @@ def main():
                     result.update(execute(task), ok=True)
                 except (OSError, subprocess.SubprocessError, ValueError, KeyError):
                     result["error"] = "配置校验、服务操作或出口回测失败。"
+                    print("Yboard egress task failed:", task["action"], flush=True)
                 replace(result_path, json.dumps(result).encode())
                 continue
         except (URLError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

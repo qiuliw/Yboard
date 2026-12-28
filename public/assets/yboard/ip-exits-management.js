@@ -29,6 +29,7 @@
     awaiting_resource: '等待资源',
     blocked: '暂缓',
     failed: '失败',
+    partial: '部分成功',
     completed: '已完成',
     cancelled: '已取消',
     available: '在库',

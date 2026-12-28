@@ -224,25 +224,34 @@ class EgressMachines
 
     private function complete(object $task, ?array $payload, array $result, array $listeners): void
     {
-        $ok = $result['ok'] && !in_array(false, array_column($result['checks'] ?? [], 'ok'), true);
         $resources = $payload['resources'] ?? ($payload ? [$payload] : []);
         $enable = $task->action !== 'disable';
+        $verified = !$resources && $result['ok'] && !in_array(false, array_column($result['checks'] ?? [], 'ok'), true);
+        $passed = 0;
         foreach ($resources as $resource) {
             $ip = $resource['endpoint']['host'];
-            $ok = $ok && ($enable ? ($result['checks'][$ip]['ok'] ?? false) : !in_array($ip, $listeners, true));
-        }
-        foreach ($resources as $resource) {
+            $ok = $result['ok'] && ($enable
+                ? ($result['checks'][$ip]['ok'] ?? false) && in_array($ip, $listeners, true)
+                : !in_array($ip, $listeners, true));
             $fields = ['status' => $resource['old_status'], 'updated_at' => now()];
             if ($ok && $enable) {
                 $fields = array_replace($fields, ['status' => 'available', 'country' => $resource['country'],
                     'expires_at' => $resource['expires_at']]);
             } elseif ($ok) {
                 $fields['status'] = 'unavailable';
+            } elseif ($task->action === 'enable_range' && $result['ok']) {
+                $fields['status'] = 'unavailable';
             }
+            $passed += (int) $ok;
             DB::table('ip_resources')->where('id', $resource['resource_id'])->where('status', 'reserved')->update($fields);
         }
+        $status = match (true) {
+            $verified || ($resources && $passed === count($resources)) => 'completed',
+            $passed > 0 => 'partial',
+            default => 'failed',
+        };
         DB::table('ip_exit_machine_tasks')->where('id', $task->id)->update([
-            'status' => $ok ? 'completed' : 'failed', 'payload' => null,
+            'status' => $status, 'payload' => null,
             'result' => json_encode($result, JSON_THROW_ON_ERROR), 'updated_at' => now(),
         ]);
     }
