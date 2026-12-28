@@ -5,6 +5,7 @@ namespace Plugin\IpExits\Controllers;
 use App\Http\Controllers\Controller;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Plugin\IpExits\Models\FulfillmentPolicy;
 use Plugin\IpExits\Services\FulfillmentService;
 
 class FulfillmentController extends Controller
@@ -28,9 +29,12 @@ class FulfillmentController extends Controller
         $job = DB::table('ip_fulfillment_jobs')->where('id', $jobId)->first();
         abort_unless($job, 404);
         if ($job->status !== 'pending'
-            || !DB::table('ip_requests')->where('order_id', $job->order_id)
-                ->whereNotNull('policy_id')->whereNotNull('resource_id')->exists()) {
-            return $this->fail([409, '请确认订单已绑定策略、完成采购且任务待履约']);
+            || !DB::table('ip_requests as request')
+                ->join('ip_fulfillment_policies as policy', 'policy.id', '=', 'request.policy_id')
+                ->where('request.order_id', $job->order_id)
+                ->where(fn ($query) => $query->whereNotNull('request.resource_id')
+                    ->orWhere('policy.source', FulfillmentPolicy::RANDOM_INVENTORY))->exists()) {
+            return $this->fail([409, '请确认订单已绑定策略，且任务处于待履约状态']);
         }
 
         try {

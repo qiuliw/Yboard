@@ -21,7 +21,7 @@ class AdminPageController extends Controller
                     array_flip(['host', 'port'])) : null,
             ]);
         $sharedGroups = app(FulfillmentService::class)->sharedGroupQuery()->orderBy('name')->get(['id', 'name']);
-        $policies = FulfillmentPolicy::select(['id', 'name', 'machine_id', 'mode', 'provider_id', 'country', 'city', 'days', 'product', 'business'])
+        $policies = FulfillmentPolicy::select(['id', 'name', 'machine_id', 'mode', 'source', 'egress_machine_id', 'provider_id', 'country', 'city', 'days', 'product', 'business'])
             ->with('machine:id,name')->withCount('planOptions')->orderBy('name')->get();
         $providers = DB::table('ip_providers')->orderBy('name')->get(['id', 'name', 'kind', 'user_id', 'enabled']);
         $providerTypes = ProcurementService::PROVIDER_TYPES;
@@ -37,8 +37,8 @@ class AdminPageController extends Controller
                 ->orWhere(fn ($expired) => $expired->where('resource.status', 'expired')->whereNotNull('resource.user_id'))
                 ->orWhere(fn ($available) => $available->where('resource.status', 'available')
                     ->whereNull('resource.user_id')->whereNull('resource.purchase_request_id')))
-            ->orderByDesc('resource.updated_at')->limit(100)
-            ->get(['resource.id', 'resource.provider_id', 'resource.public_ip', 'resource.external_id',
+            ->orderByDesc('resource.updated_at')
+            ->get(['resource.id', 'resource.provider_id', 'resource.egress_machine_id', 'resource.public_ip', 'resource.external_id',
                 'resource.country', 'resource.city', 'resource.status', 'resource.expires_at', 'node.name as node_name',
                 'node.port as node_port', 'node.group_ids as node_groups', 'node.tags as node_tags',
                 'machine.name as machine_name', 'link.node_id', 'link.revision', 'link.expires_at as access_expires_at',
@@ -68,10 +68,11 @@ class AdminPageController extends Controller
             $purchase->status = $this->purchaseStatus($purchase->status, $purchase->failure);
             unset($purchase->operation, $purchase->result);
         }
+        $policyById = $policies->keyBy('id');
         foreach ($jobs as $job) {
             $job->purchase_failure = $purchaseJobs->get($job->request_id)?->failure;
+            $job->source = $policyById->get($job->policy_id)?->source;
         }
-        $policyById = $policies->keyBy('id');
         $providerById = $providers->keyBy('id');
         foreach ($requests as $request) {
             $request->purchase = $purchaseJobs->get($request->id);
@@ -79,6 +80,7 @@ class AdminPageController extends Controller
             $settings = ProcurementService::settingsFor($request, $policy);
             $provider = $providerById->get($request->purchase?->provider_id ?? $settings['provider_id']);
             $request->policy_name = $policy?->name;
+            $request->source = $policy?->source;
             $request->provider_name = $provider?->name;
             $request->purchase_city = $settings['city'];
             $request->purchase_country = $settings['country'];

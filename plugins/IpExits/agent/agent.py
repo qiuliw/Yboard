@@ -65,7 +65,7 @@ def status():
     }
 
 
-def probe(config):
+def probe(config, selected=None):
     def check(pair):
         ip, inbound = pair
         user = inbound["users"][0]
@@ -81,8 +81,11 @@ def probe(config):
             observed = ""
         return ip, {"ok": observed == ip}
 
-    with ThreadPoolExecutor(max_workers=8) as workers:
-        return dict(workers.map(check, entries(config).items()))
+    targets = entries(config).items()
+    if selected is not None:
+        targets = ((ip, inbound) for ip, inbound in targets if ip in selected)
+    with ThreadPoolExecutor(max_workers=16) as workers:
+        return dict(workers.map(check, targets))
 
 
 def build_change(config, action, endpoint, addresses):
@@ -151,11 +154,12 @@ def restore():
     recovery.unlink()
 
 
-def apply(action, endpoint):
+def apply(action, endpoints, selected=None):
     config = read(CONFIG)
-    addresses = local_addresses()
-    if not build_change(config, action, endpoint, addresses):
-        return {"checks": probe(config), "changed": False}
+    addresses = set(local_addresses())
+    changed = [build_change(config, action, endpoint, addresses) for endpoint in endpoints]
+    if not any(changed):
+        return {"checks": probe(config, selected), "changed": False}
 
     new_config = json.dumps(config, indent=2).encode()
     new_firewall = firewall(config, addresses)
@@ -173,7 +177,7 @@ def apply(action, endpoint):
         replace(CONFIG, new_config)
         run("systemctl", "reload", UNIT)
         for _ in range(3):
-            checks = probe(config)
+            checks = probe(config, selected)
             if all(item["ok"] for item in checks.values()):
                 break
             time.sleep(1)
@@ -195,7 +199,12 @@ def execute(task):
         run("systemctl", "reload", UNIT)
         return {"checks": probe(read(CONFIG))}
     if action in ("enable", "disable"):
-        return apply(action, task["endpoint"])
+        endpoint = task["endpoint"]
+        selected = {endpoint["host"]} if action == "enable" else None
+        return apply(action, [endpoint], selected)
+    if action == "enable_range":
+        endpoints = task["endpoints"]
+        return apply("enable", endpoints, {endpoint["host"] for endpoint in endpoints})
     raise ValueError("不支持该任务类型")
 
 
@@ -206,7 +215,7 @@ def sync(settings, heartbeat, result):
         "Accept": "application/json",
     })
     with build_opener(NoRedirect).open(req, timeout=12) as response:
-        return json.loads(response.read(65536))["data"]
+        return json.loads(response.read(262144))["data"]
 
 
 def main():

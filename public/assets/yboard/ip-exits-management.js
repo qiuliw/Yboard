@@ -9,11 +9,12 @@
     inventory: '库存',
     jobs: '履约任务',
   };
-  const egressActions = {probe: '连通性检查', reload: '重载 sing-box', enable: '启用出口', disable: '停用出口'};
+  const egressActions = {probe: '连通性检查', reload: '重载 sing-box', enable: '启用出口', enable_range: '批量导入 IP', disable: '停用出口'};
   const modes = {
     manual: '手动开通',
-    automatic: '自动采购并开通',
+    automatic: '自动开通',
   };
+  const sources = {procurement: '供应商采购', random_inventory: '库存随机分配'};
   const products = {native: '原生 IP', broadcast: '广播 IP'};
   const states = {
     awaiting_payment: '待付款',
@@ -63,6 +64,9 @@
       case 'policy': {
         const machines = options(configuredMachines(data));
         const providers = options(providerOptions(data));
+        const egressMachines = options(data.egressMachines);
+        const random = values => values.source === 'random_inventory';
+        const procurement = values => !random(values);
         return {
           title: item ? '编辑策略' : '新增策略', path: '/policies', success: '策略已保存', columns: 2,
           fields: [
@@ -70,23 +74,27 @@
             {name: 'machine_id', label: '接入服务器', options: machines, required: true, placeholder: '选择接入服务器',
               hint: machines.length === 0 ? '请先在「接入服务器」配置端口池。' : undefined},
             {name: 'mode', label: '开通方式', options: Object.entries(modes), required: true},
-            {name: 'procurement', label: '采购设置', type: 'heading'},
-            {name: 'provider_id', label: '采购供应商', options: providers, required: true, placeholder: '选择供应商',
+            {name: 'source', label: '出口来源', options: Object.entries(sources), required: true},
+            {name: 'egress_machine_id', label: '库存出口机器', options: egressMachines, required: true,
+              placeholder: '选择出口机器', show: random},
+            {name: 'provider_id', label: '采购供应商', options: providers, required: true, placeholder: '选择供应商', show: procurement,
               hint: providers.length === 0 ? '请先在「供应商」添加并启用账号。' : undefined},
-            {name: 'product', label: '产品', options: Object.entries(products), required: true},
+            {name: 'product', label: '产品', options: Object.entries(products), required: true, show: procurement},
             {name: 'country', label: '默认国家或地区代码', maxLength: 8, placeholder: 'US'},
-            {name: 'city', label: '默认采购城市', required: true, maxLength: 128},
-            {name: 'days', label: '采购天数', type: 'number', min: 1, max: 366, required: true},
-            {name: 'business', label: '业务场景', required: true, maxLength: 128},
+            {name: 'city', label: '城市', required: procurement, maxLength: 128},
+            {name: 'days', label: '采购天数', type: 'number', min: 1, max: 366, required: true, show: procurement},
+            {name: 'business', label: '业务场景', required: true, maxLength: 128, show: procurement},
           ],
           values: {
             name: item?.name ?? '', machine_id: machines.some(([id]) => id === String(item?.machine_id)) ? String(item.machine_id) : '',
-            mode: item?.mode ?? 'manual',
+            mode: item?.mode ?? 'manual', source: item?.source ?? 'procurement',
+            egress_machine_id: item?.egress_machine_id ?? '',
             provider_id: providers.some(([id]) => id === item?.provider_id) ? item.provider_id : '',
             country: item?.country ?? '', city: item?.city ?? '', days: item?.days ?? 30,
             product: item?.product ?? 'native', business: item?.business ?? 'other',
           },
-          payload: values => ({...values, id: item?.id ?? null, machine_id: Number(values.machine_id), days: Number(values.days)}),
+          payload: values => ({...values, id: item?.id ?? null, machine_id: Number(values.machine_id),
+            days: random(values) ? null : Number(values.days)}),
         };
       }
       case 'machine-ingress': {
@@ -127,9 +135,11 @@
       case 'egress-probe':
       case 'egress-reload':
       case 'egress-enable':
+      case 'egress-enable_range':
       case 'egress-disable': {
         const action = type.slice('egress-'.length);
         const configuring = action === 'enable' || action === 'disable';
+        const enabling = action === 'enable' || action === 'enable_range';
         const listeners = item.agent?.listeners ?? [];
         const addresses = item.agent?.addresses ?? [];
         const candidates = action === 'enable' ? addresses.filter(ip => !listeners.includes(ip))
@@ -141,14 +151,17 @@
           fields: [
             ...(configuring ? [{name: 'ip', label: '出口 IP', options: candidates.map(ip => [ip, ip]), required: true, placeholder: '选择已配置的地址',
               hint: candidates.length === 0 ? '没有符合条件的地址。' : undefined}] : []),
-            ...(action === 'enable' ? [
+            ...(action === 'enable_range' ? [{name: 'ranges', label: 'IP 地址和号段', type: 'textarea', required: true,
+              maxLength: 10000, placeholder: '204.202.12.1 - 204.202.12.253', hint: '每行一个 IP 或起止号段，也可用逗号分隔。'}] : []),
+            ...(enabling ? [
               {name: 'country', label: '国家代码', required: true, placeholder: 'US', maxLength: 2},
               {name: 'expires_at', label: '库存有效期（面板时间）', type: 'datetime-local', required: true},
             ] : []),
           ],
-          values: {ip: '', country: '', expires_at: ''},
-          payload: values => action === 'enable' ? {action, ip: values.ip, country: values.country.toUpperCase(),
-            expires_at: values.expires_at.replace('T', ' ') + ':00'}
+          values: {ip: '', ranges: '', country: '', expires_at: ''},
+          payload: values => enabling ? {action,
+            ...(action === 'enable_range' ? {ranges: values.ranges} : {ip: values.ip}),
+            country: values.country.trim().toUpperCase(), expires_at: values.expires_at.replace('T', ' ') + ':00'}
             : action === 'disable' ? {action, ip: values.ip} : {action},
         };
       }
@@ -294,7 +307,8 @@
     const prefix = react.useId();
     const [values, setValues] = react.useState(dialog.values ?? {});
     const [validationError, setValidationError] = react.useState('');
-    const fields = dialog.fields ?? [];
+    const fields = (dialog.fields ?? []).filter(field => !field.show || field.show(values))
+      .map(({show, required, ...field}) => ({...field, required: typeof required === 'function' ? required(values) : required}));
 
     function update(name, value) {
       setValidationError('');
@@ -343,6 +357,11 @@
             return h('div', {key: name, className: 'flex items-center gap-2'},
               h(ui.Checkbox, {id, checked: values[name], disabled: busy, onCheckedChange: value => update(name, value === true)}),
               h(ui.Label, {htmlFor: id}, label));
+          } else if (type === 'textarea') {
+            control = h('textarea', {...attributes, id, name, value: values[name], placeholder, required, disabled: busy,
+              rows: 6, 'aria-describedby': hint ? `${id}-hint` : undefined,
+              className: 'w-full rounded-md border border-input bg-background px-3 py-2 text-sm',
+              onChange: event => update(name, event.target.value)});
           } else {
             const Input = type === 'password' ? ui.PasswordInput : ui.Input;
             control = h(Input, {
@@ -425,6 +444,7 @@
     const enabled = item => Number(item.enabled) === 1;
     const providerKind = item => Object.hasOwn(data.providerTypes, item.kind) ? data.providerTypes[item.kind] : item.kind;
     const providers = new Map(data.providers.map(provider => [provider.id, provider.name]));
+    const egressMachines = new Map(data.egressMachines.map(machine => [machine.id, machine.name]));
 
     switch (tab) {
       case 'policies':
@@ -434,8 +454,10 @@
             cell('策略名称', item => item.name),
             cell('接入服务器', item => item.machine?.name ?? '待配置'),
             cell('开通方式', item => modes[item.mode] ?? item.mode),
-            cell('采购供应商', item => providers.get(item.provider_id) ?? '待配置'),
-            cell('采购地区', region),
+            cell('出口来源', item => item.source === 'random_inventory'
+              ? [sources.random_inventory, egressMachines.get(item.egress_machine_id)].filter(Boolean).join(' · ')
+              : providers.get(item.provider_id) ?? '待配置'),
+            cell('默认地区', region),
             cell('绑定套餐', item => item.plan_options_count),
             actions(item => [
               edit(() => open('policy', item)),
@@ -488,7 +510,7 @@
             cell('订单 / 采购', requestNumber, item => [requestNumber(item), item.id].join(' ')),
             cell('用户', item => item.user_id),
             cell('履约策略', item => item.policy_name),
-            cell('采购供应商', item => item.provider_name ?? '待配置'),
+            cell('出口来源', item => item.source === 'random_inventory' ? sources.random_inventory : item.provider_name ?? '待配置'),
             cell('地区', item => region({country: item.purchase_country, city: item.purchase_city})),
             cell('状态', showStatus, state),
             cell('采购结果', item => {
@@ -498,7 +520,7 @@
                 : status;
             }, item => item.purchase && [state(item.purchase), purchaseFailureText(item.purchase.failure)].join(' ')),
             actions(item => {
-              if (item.inventory_purchase) return null;
+              if (item.inventory_purchase || item.source === 'random_inventory') return null;
               if (!item.purchase && !item.resource_id && ['paid', 'fulfilling'].includes(item.status)) {
                 return more('采购', () => open('purchase', item), {
                   opensDialog: true, disabled: !item.can_purchase,
@@ -521,8 +543,8 @@
           add: '采购到库存', editor: 'inventory-purchase',
           columns: [
             cell('出口 IP', item => item.public_ip),
-            cell('供应商', item => providers.get(item.provider_id) ?? '—'),
-            cell('外部 ID', item => item.external_id),
+            cell('库存来源', item => egressMachines.get(item.egress_machine_id) ?? providers.get(item.provider_id) ?? '—'),
+            cell('外部 ID', item => item.egress_machine_id ? null : item.external_id),
             cell('地区', region),
             cell('状态', showStatus, state),
             cell('使用者', item => item.owner_email ?? (item.owner_id ? `用户 #${item.owner_id}` : null)),
@@ -569,7 +591,7 @@
               if (['failed', 'awaiting_resource', 'blocked'].includes(item.status)) {
                 return more('重试履约', () => run(endpoint('/fulfillment/jobs', item.id, '/retry'), 'POST', undefined, '任务已重新排队'));
               }
-              if (item.status === 'pending' && item.resource_id) {
+              if (item.status === 'pending' && (item.resource_id || item.source === 'random_inventory')) {
                 return more('开通独享 IP', () => run(endpoint('/fulfillment/jobs', item.id, '/provision'), 'POST', undefined, '独享 IP 已开通'));
               }
               return null;

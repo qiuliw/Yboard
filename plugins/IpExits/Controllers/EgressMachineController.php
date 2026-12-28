@@ -34,10 +34,11 @@ class EgressMachineController extends Controller
     public function queue(Request $request, string $machineId, EgressMachines $machines)
     {
         $values = $request->validate([
-            'action' => 'required|in:probe,reload,enable,disable',
+            'action' => 'required|in:probe,reload,enable,enable_range,disable',
             'ip' => 'required_if:action,enable,disable|nullable|ipv4',
-            'country' => 'required_if:action,enable|nullable|regex:/^[A-Z]{2}$/D',
-            'expires_at' => 'required_if:action,enable|nullable|date_format:Y-m-d H:i:s|after:now',
+            'ranges' => 'required_if:action,enable_range|nullable|string|max:10000',
+            'country' => 'required_if:action,enable,enable_range|nullable|regex:/^[A-Z]{2}$/D',
+            'expires_at' => 'required_if:action,enable,enable_range|nullable|date_format:Y-m-d H:i:s|after:now',
         ]);
         try {
             return $this->success(['id' => $machines->queue($machineId, $values['action'], $values)]);
@@ -51,16 +52,16 @@ class EgressMachineController extends Controller
         $data = $request->validate([
             'status' => 'required|array:service_active,addresses,listeners',
             'status.service_active' => 'required|boolean',
-            'status.addresses' => 'present|array|max:64',
+            'status.addresses' => 'present|array|max:' . (EgressMachines::MAX_ADDRESSES + 32),
             'status.addresses.*' => 'ipv4',
-            'status.listeners' => 'present|array|max:32',
+            'status.listeners' => 'present|array|max:' . EgressMachines::MAX_ADDRESSES,
             'status.listeners.*' => 'ipv4',
             'result' => 'nullable|array:id,ok,error,checks,changed',
             'result.id' => 'required_with:result|uuid',
             'result.ok' => 'required_with:result|boolean',
             'result.error' => 'nullable|string|max:300',
             'result.changed' => 'nullable|boolean',
-            'result.checks' => 'nullable|array|max:32',
+            'result.checks' => 'nullable|array|max:' . EgressMachines::MAX_ADDRESSES,
             'result.checks.*' => 'array:ok',
             'result.checks.*.ok' => 'required|boolean',
         ]);

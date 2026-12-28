@@ -160,7 +160,7 @@ class FulfillmentService
                 return null;
             }
             $this->paidOrder($job);
-            $request = DB::table('ip_requests')->where('order_id', $job->order_id)->first();
+            $request = DB::table('ip_requests')->where('order_id', $job->order_id)->lockForUpdate()->first();
             $policy = $request?->policy_id ? FulfillmentPolicy::find($request->policy_id) : null;
             if (!$policy) {
                 $this->awaitResource($jobId, '订单未关联履约策略');
@@ -175,7 +175,8 @@ class FulfillmentService
                 $this->awaitResource($jobId, '请检查采购供应商、采购配置和履约策略');
                 return null;
             }
-            if (!$request->resource_id) {
+            $random = $policy->source === FulfillmentPolicy::RANDOM_INVENTORY && !$request->resource_id;
+            if (!$request->resource_id && !$random) {
                 $purchase = ProcurementService::settingsFor($request, $policy);
                 if (!$automatic || !$purchase['provider_id'] || !$purchase['city'] || !$purchase['days']) {
                     $this->awaitResource($jobId, '请先完成本单采购，或在履约策略中补齐采购配置');
@@ -186,6 +187,22 @@ class FulfillmentService
             $port = $this->reservePort($job, $ingress);
             if (!$port) {
                 $this->awaitResource($jobId, '接入服务器没有可用端口');
+                return null;
+            }
+
+            if ($random) {
+                $resource = $this->randomInventory($policy, $request);
+                if (!$resource) {
+                    DB::table('ip_fulfillment_jobs')->where('id', $jobId)->update([
+                        'ingress_host' => null, 'ingress_machine_id' => null,
+                        'ingress_port' => null, 'ingress_server_port' => null,
+                    ]);
+                    $this->awaitResource($jobId, '所选出口机器没有符合地区要求的可用库存');
+                    return null;
+                }
+
+                $node = $this->exitNode($ingress, $resource, $port, '独享 IP', 'yboard-exclusive');
+                $this->activate($job, $resource, $node);
                 return null;
             }
 
@@ -257,6 +274,23 @@ class FulfillmentService
 
             return $node->id;
         }, 3);
+    }
+
+    private function randomInventory(FulfillmentPolicy $policy, object $request): ?object
+    {
+        if (!$policy->egress_machine_id) {
+            return null;
+        }
+
+        return DB::table('ip_resources')
+            ->where('egress_machine_id', $policy->egress_machine_id)
+            ->where('status', 'available')
+            ->whereNull('user_id')->whereNull('purchase_request_id')
+            ->where('expires_at', '>', now())
+            ->when($request->country, fn ($query, $country) => $query->where('country', $country))
+            ->when($request->city, fn ($query, $city) => $query->where('city', $city))
+            ->whereNotExists(fn ($query) => $query->from('ip_exit_links')->whereColumn('resource_id', 'ip_resources.id'))
+            ->inRandomOrder()->lockForUpdate()->first();
     }
 
     private function availableInventory(string $resourceId): object
