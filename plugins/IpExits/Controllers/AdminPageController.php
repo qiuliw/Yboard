@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\ServerMachine;
 use Illuminate\Support\Facades\DB;
 use Plugin\IpExits\Models\FulfillmentPolicy;
+use Plugin\IpExits\Services\EgressMachines;
 use Plugin\IpExits\Services\FulfillmentService;
 use Plugin\IpExits\Services\ProcurementService;
 use Plugin\IpExits\Services\WanzihkRequestException;
@@ -109,8 +110,9 @@ class AdminPageController extends Controller
             });
         $requests = $requests->concat($inventoryPurchases)->sortByDesc('created_at')->take(50)->values();
 
+        $egressMachines = app(EgressMachines::class)->machines();
         return $this->success(compact(
-            'machines', 'sharedGroups', 'policies', 'providers', 'providerTypes', 'requests', 'inventory', 'jobs'
+            'machines', 'egressMachines', 'sharedGroups', 'policies', 'providers', 'providerTypes', 'requests', 'inventory', 'jobs'
         ))->header('Cache-Control', 'private, no-store');
     }
 

@@ -1,0 +1,21 @@
+[Unit]
+Description=Yboard self-hosted egress agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/lib/wafvpn-egress-agent/agent.py
+Restart=on-failure
+RestartSec=5
+StateDirectory=wafvpn-egress-agent
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/sing-box
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
