@@ -29,11 +29,16 @@ class FulfillmentService
         }
 
         $binding = PlanOption::whereKey($order->plan_id)->lockForUpdate()->first();
-        $policy = $binding?->fulfillmentPolicy;
         $choice = PlanFulfillmentSettings::countryChoice($binding, $country);
         Order::whereKey($order->id)->update(['ip_fulfillment_snapshotted' => true]);
-        if (!$policy) {
+        if (!$binding) {
             return;
+        }
+
+        $policyId = $choice['fulfillment_policy_id'] ?? $binding->fulfillment_policy_id;
+        $policy = FulfillmentPolicy::whereKey($policyId)->lockForUpdate()->first();
+        if (!$policy) {
+            throw new ApiException('该地区的独享 IP 策略暂不可用，请联系管理员。', 409);
         }
 
         $user = User::findOrFail($order->user_id);
@@ -51,9 +56,13 @@ class FulfillmentService
         }
 
         $request = $this->createRequest($order, $policy, 'awaiting_payment', $requiredUntil, $choice, $renewal);
-        if (!$renewal && $request->source === FulfillmentPolicy::PROCUREMENT
-            && ProcurementService::settingsFor($request, $policy)['days'] > ProcurementService::MAX_RENTAL_DAYS) {
-            throw new ApiException('该套餐周期超出上游可采购的 IP 租期。', 409);
+        if (!$renewal && $request->source === FulfillmentPolicy::PROCUREMENT) {
+            if ($choice && $policy->mode === FulfillmentPolicy::AUTOMATIC && blank($request->city)) {
+                throw new ApiException('该地区的独享 IP 采购城市尚未配置，请联系管理员。', 409);
+            }
+            if (ProcurementService::settingsFor($request, $policy)['days'] > ProcurementService::MAX_RENTAL_DAYS) {
+                throw new ApiException('该套餐周期超出上游可采购的 IP 租期。', 409);
+            }
         }
         if (!$renewal && $request->source === FulfillmentPolicy::RANDOM_INVENTORY) {
             $resource = $this->inventory->pick($request);

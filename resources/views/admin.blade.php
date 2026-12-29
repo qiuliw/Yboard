@@ -15,7 +15,7 @@
     };
   </script>
   @if($ipFulfillmentEnabled ?? false)
-    <script src="/assets/yboard/ip-exits-admin.js?v=11"></script>
+    <script src="/assets/yboard/ip-exits-admin.js?v=12"></script>
     <script src="/assets/yboard/ip-exits-management.js?v=26"></script>
   @endif
   <script src="/assets/yboard/client-packages.js?v=1"></script>

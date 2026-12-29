@@ -93,7 +93,8 @@ class PlanFulfillmentSettings
             'sometimes', 'nullable', 'integer', Rule::exists(FulfillmentPolicy::class, 'id'),
         ];
         $rules['hooks.ip_countries'] = ['sometimes', 'array', 'max:50'];
-        $rules['hooks.ip_countries.*'] = ['array:code,name,city,prices'];
+        $rules['hooks.ip_countries.*'] = ['array:code,name,city,prices,fulfillment_policy_id'];
+        $rules['hooks.ip_countries.*.fulfillment_policy_id'] = ['nullable', 'integer', 'min:1'];
         $rules['hooks.ip_countries.*.code'] = ['required', 'string', 'regex:/^[A-Z]{2}$/D', 'distinct'];
         $rules['hooks.ip_countries.*.name'] = ['nullable', 'string', 'max:64'];
         $rules['hooks.ip_countries.*.city'] = ['nullable', 'string', 'max:128'];
@@ -116,20 +117,29 @@ class PlanFulfillmentSettings
             PlanOption::whereKey($plan->id)->delete();
             return;
         }
-        $policy = FulfillmentPolicy::whereKey($policyId)->lockForUpdate()->first();
-        if (!$policy) {
+        $binding = PlanOption::firstOrNew(['plan_id' => $plan->id]);
+        $countries = $hooks['ip_countries'] ?? $binding->countries ?? [];
+        $ids = array_filter([$policyId, ...array_column($countries, 'fulfillment_policy_id')]);
+        $policies = FulfillmentPolicy::whereKey($ids)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        if (!$policies->has($policyId)) {
             throw ValidationException::withMessages(['hooks.ip_fulfillment_policy_id' => '请选择有效的 IP 管理策略']);
         }
 
-        $binding = PlanOption::firstOrNew(['plan_id' => $plan->id]);
-        $countries = $hooks['ip_countries'] ?? $binding->countries ?? [];
-        if ($policy->source === FulfillmentPolicy::RANDOM_INVENTORY) {
-            foreach ($countries as &$country) {
-                unset($country['city']);
+        foreach ($countries as $index => $country) {
+            $policy = $policies->get($country['fulfillment_policy_id'] ?? $policyId);
+            if (!$policy) {
+                throw ValidationException::withMessages(["hooks.ip_countries.$index.fulfillment_policy_id" => "请为 {$country['code']} 选择有效的 IP 管理策略"]);
             }
-            unset($country);
-        } elseif ($policy->mode === FulfillmentPolicy::AUTOMATIC && collect($countries)->contains(fn ($country) => blank($country['city'] ?? null))) {
-            throw ValidationException::withMessages(['hooks.ip_countries' => '请为每个选项填写供应商使用的城市名称']);
+            if (isset($country['fulfillment_policy_id'])) {
+                $countries[$index]['fulfillment_policy_id'] = $policy->id;
+            } else {
+                unset($countries[$index]['fulfillment_policy_id']);
+            }
+            if ($policy->source === FulfillmentPolicy::RANDOM_INVENTORY) {
+                unset($countries[$index]['city']);
+            } elseif ($policy->mode === FulfillmentPolicy::AUTOMATIC && blank($country['city'] ?? null)) {
+                throw ValidationException::withMessages(["hooks.ip_countries.$index.city" => "请为 {$country['code']} 填写供应商使用的城市名称"]);
+            }
         }
         $binding->fill(['fulfillment_policy_id' => $policyId, 'countries' => array_values($countries)])->save();
     }

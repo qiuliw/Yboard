@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\ServerMachine;
 use Illuminate\Support\Facades\DB;
 use Plugin\IpExits\Models\FulfillmentPolicy;
+use Plugin\IpExits\Models\PlanOption;
 use Plugin\IpExits\Services\EgressMachines;
 use Plugin\IpExits\Services\FulfillmentService;
 use Plugin\IpExits\Services\ProcurementService;
@@ -22,7 +23,11 @@ class AdminPageController extends Controller
             ]);
         $sharedGroups = app(FulfillmentService::class)->sharedGroupQuery()->orderBy('name')->get(['id', 'name']);
         $policies = FulfillmentPolicy::select(['id', 'name', 'machine_id', 'mode', 'source', 'egress_machine_id', 'provider_id', 'country', 'city', 'days', 'product', 'business'])
-            ->with('machine:id,name')->withCount('planOptions')->orderBy('name')->get();
+            ->with('machine:id,name')->orderBy('name')->get();
+        $planCounts = PlanOption::policyPlanCounts();
+        foreach ($policies as $policy) {
+            $policy->plan_options_count = $planCounts[$policy->id] ?? 0;
+        }
         $providers = DB::table('ip_providers')->orderBy('name')->get(['id', 'name', 'kind', 'user_id', 'enabled']);
         $providerTypes = ProcurementService::PROVIDER_TYPES;
         $requests = DB::table('ip_requests')->orderByDesc('created_at')->limit(50)
