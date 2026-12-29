@@ -7,13 +7,19 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Plugin\IpExits\Models\FulfillmentPolicy;
+use Plugin\IpExits\Models\PlanOption;
 use Plugin\IpExits\Services\ProcurementService;
 
 class FulfillmentPolicyController extends Controller
 {
     public function index()
     {
-        return $this->success(FulfillmentPolicy::orderBy('name')->get(['id', 'name', 'mode', 'source']));
+        $policies = DB::table('ip_fulfillment_policies as policy')
+            ->leftJoin('ip_exit_machines as egress', 'egress.id', '=', 'policy.egress_machine_id')
+            ->orderBy('policy.name')
+            ->get(['policy.id', 'policy.name', 'policy.mode', 'policy.source', 'egress.name as egress_name']);
+
+        return $this->success($policies);
     }
 
     public function save(Request $request)
@@ -68,7 +74,7 @@ class FulfillmentPolicyController extends Controller
     {
         return DB::transaction(function () use ($policyId) {
             $policy = FulfillmentPolicy::whereKey($policyId)->lockForUpdate()->firstOrFail();
-            if ($policy->planOptions()->exists()) {
+            if (isset(PlanOption::policyPlanCounts()[$policyId])) {
                 return $this->fail([409, '策略仍绑定套餐，请先在套餐编辑页解除绑定']);
             }
             if (DB::table('ip_requests')->where('policy_id', $policyId)->whereIn('status', ['awaiting_payment', 'pending', 'paid', 'fulfilling'])->exists()) {

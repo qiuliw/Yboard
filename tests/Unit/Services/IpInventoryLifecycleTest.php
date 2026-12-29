@@ -3,6 +3,8 @@
 namespace Tests\Unit\Services;
 
 use App\Exceptions\ApiException;
+use App\Http\Controllers\V2\Admin\PlanController;
+use App\Models\Order;
 use App\Models\Plan;
 use App\Models\Plugin;
 use App\Models\Server;
@@ -14,8 +16,12 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Str;
+use Laravel\Sanctum\Sanctum;
+use Plugin\IpExits\Controllers\FulfillmentPolicyController;
 use Plugin\IpExits\Models\FulfillmentPolicy;
+use Plugin\IpExits\Models\PlanOption;
 use Plugin\IpExits\Services\FulfillmentService;
 use Plugin\IpExits\Services\PlanFulfillmentSettings;
 use Tests\TestCase;
@@ -79,6 +85,112 @@ class IpInventoryLifecycleTest extends TestCase
             'email' => 'buyer@example.test', 'password' => 'fixture', 'uuid' => (string) Str::uuid(),
             'token' => Str::random(32), 'balance' => 5000,
         ]);
+    }
+
+    public function test_country_override_reserves_local_stock_while_other_countries_keep_the_default_policy(): void
+    {
+        $stock = FulfillmentPolicy::firstOrFail();
+        $supplier = FulfillmentPolicy::create([
+            'name' => 'Default procurement', 'mode' => FulfillmentPolicy::AUTOMATIC, 'machine_id' => $this->ingress->id,
+            'source' => FulfillmentPolicy::PROCUREMENT, 'provider_id' => (string) Str::uuid(),
+            'country' => 'HK', 'city' => 'Hong Kong', 'days' => 30,
+        ]);
+        $payload = [
+            'id' => $this->plan->id, 'name' => $this->plan->name, 'transfer_enable' => 10, 'capacity_limit' => null, 'prices' => $this->plan->prices,
+            'hooks' => ['ip_fulfillment_policy_id' => $supplier->id, 'ip_countries' => [
+                ['code' => 'US', 'city' => 'Los Angeles', 'fulfillment_policy_id' => $stock->id],
+                ['code' => 'JP', 'city' => 'Tokyo', 'prices' => ['monthly' => '12.50'], 'fulfillment_policy_id' => null],
+            ]],
+        ];
+        $adminUrl = '/' . Route::getRoutes()->getByAction(PlanController::class . '@save')->uri();
+        Sanctum::actingAs(new User(['is_admin' => true]));
+        $this->postJson($adminUrl, $payload)->assertOk();
+        $stored = PlanOption::findOrFail($this->plan->id);
+        $this->assertSame($supplier->id, $stored->fulfillment_policy_id);
+        $fetchUrl = '/' . Route::getRoutes()->getByAction(PlanController::class . '@fetch')->uri();
+        $this->getJson($fetchUrl)->assertOk()
+            ->assertJsonPath('data.0.hooks.ip_fulfillment_policy_id', $supplier->id)
+            ->assertJsonPath('data.0.hooks.ip_countries.0.fulfillment_policy_id', $stock->id);
+        $policies = app(FulfillmentPolicyController::class)->index()->getData(true)['data'];
+        $this->assertSame('Stock machine', collect($policies)->firstWhere('id', $stock->id)['egress_name']);
+        $this->assertSame(['code' => 'US', 'fulfillment_policy_id' => $stock->id], $stored->countries[0]);
+        $this->assertArrayNotHasKey('fulfillment_policy_id', $stored->countries[1]);
+        $this->getJson('/api/v1/guest/plan/fetch')->assertOk()
+            ->assertJsonPath('data.0.ip_countries.0', ['code' => 'US', 'name' => '美国'])
+            ->assertJsonPath('data.0.ip_countries.1.prices.month_price', 1250)
+            ->assertJsonMissingPath('data.0.hooks');
+
+        $invalid = $payload;
+        $invalid['hooks']['ip_countries'][0]['fulfillment_policy_id'] = 99999;
+        $this->postJson($adminUrl, $invalid)->assertStatus(422);
+        $invalid = $payload;
+        unset($invalid['hooks']['ip_countries'][1]['city']);
+        $this->postJson($adminUrl, $invalid)->assertStatus(422);
+        $this->assertSame($stored->countries, $stored->fresh()->countries);
+        $this->assertSame(409, app(FulfillmentPolicyController::class)->delete($stock->id)->getStatusCode());
+
+        $this->buyer->update(['balance' => 0]);
+        Sanctum::actingAs($this->buyer);
+        $checkout = function (string $country, int $forgedPolicy) {
+            $response = $this->postJson('/api/v1/user/order/save', [
+                'plan_id' => $this->plan->id, 'period' => 'month_price', 'ip_country' => $country,
+                'fulfillment_policy_id' => $forgedPolicy,
+            ])->assertOk();
+            return Order::where('trade_no', $response->json('data'))->firstOrFail();
+        };
+        $japan = $checkout('JP', $stock->id);
+        $this->assertEquals(1250, $japan->total_amount);
+        $this->assertDatabaseHas('ip_requests', [
+            'order_id' => $japan->id, 'policy_id' => $supplier->id, 'source' => 'procurement',
+            'provider_id' => $supplier->provider_id, 'country' => 'JP', 'city' => 'Tokyo', 'resource_id' => null,
+        ]);
+        $this->assertTrue((new OrderService($japan))->cancel());
+
+        $us = $checkout('US', $supplier->id);
+        $this->assertEquals(1000, $us->total_amount);
+        $this->assertDatabaseHas('ip_requests', [
+            'order_id' => $us->id, 'policy_id' => $stock->id, 'source' => 'random_inventory',
+            'egress_machine_id' => $this->machineId, 'resource_id' => $this->resourceId,
+            'country' => 'US', 'city' => null, 'provider_id' => null,
+        ]);
+        $this->assertDatabaseHas('ip_resources', ['id' => $this->resourceId, 'status' => 'reserved']);
+
+        // Changing the plan before payment must not reroute a reserved order.
+        $payload['hooks']['ip_countries'][0]['fulfillment_policy_id'] = null;
+        app(PlanFulfillmentSettings::class)->save([$this->plan, $payload['hooks']]);
+        $this->assertTrue((new OrderService($us))->paid($us->trade_no));
+        app(FulfillmentService::class)->sweep();
+        $this->assertDatabaseHas('ip_fulfillment_jobs', ['order_id' => $us->id, 'status' => 'completed']);
+        $this->assertDatabaseHas('ip_resources', ['id' => $this->resourceId, 'status' => 'bound', 'user_id' => $this->buyer->id]);
+        $this->assertDatabaseCount('ip_jobs', 0);
+        $grant = DB::table('ip_subscription_grants')->where('order_id', $us->id)->firstOrFail();
+        $this->assertSame($this->buyer->fresh()->expired_at, strtotime($grant->expires_at));
+        Http::assertNothingSent();
+    }
+
+    public function test_country_policy_bindings_count_each_plan_once_and_missing_overrides_never_fall_back(): void
+    {
+        $stock = FulfillmentPolicy::firstOrFail();
+        $manual = FulfillmentPolicy::create(['name' => 'Other policy', 'mode' => FulfillmentPolicy::MANUAL]);
+        app(PlanFulfillmentSettings::class)->save([$this->plan, [
+            'ip_fulfillment_policy_id' => $manual->id,
+            'ip_countries' => [
+                ['code' => 'US', 'fulfillment_policy_id' => $stock->id],
+                ['code' => 'CA', 'fulfillment_policy_id' => $stock->id],
+                ['code' => 'JP', 'fulfillment_policy_id' => $manual->id],
+            ],
+        ]]);
+        $this->assertSame(1, PlanOption::policyPlanCounts()[$stock->id]);
+        $this->assertSame(1, PlanOption::policyPlanCounts()[$manual->id]);
+        $stock->delete();
+        try {
+            OrderService::createFromRequest($this->buyer, $this->plan, Plan::PERIOD_MONTHLY, options: ['ip_country' => 'US']);
+            $this->fail('A missing override must not use the default');
+        } catch (ApiException $exception) {
+            $this->assertStringContainsString('策略暂不可用', $exception->getMessage());
+        }
+        $this->assertDatabaseCount('v2_order', 0);
+        $this->assertDatabaseCount('ip_requests', 0);
     }
 
     public function test_stock_is_reserved_until_cancelled_and_same_exit_renews_and_returns_to_inventory(): void
