@@ -2,9 +2,9 @@
   const api = '/api/v1/ip-exits';
   const policyField = 'hooks.ip_fulfillment_policy_id';
   const countryField = 'hooks.ip_countries';
-  const pricePeriods = {
+  const recurringPeriods = {
     monthly: '月付', quarterly: '季付', half_yearly: '半年付', yearly: '年付',
-    two_yearly: '两年付', three_yearly: '三年付', onetime: '一次性',
+    two_yearly: '两年付', three_yearly: '三年付',
   };
 
   async function request(path, {method = "GET", body, signal} = {}) {
@@ -55,7 +55,7 @@
     const policy = policies?.find(item => Number(item.id) === Number(policyId));
     const usesInventory = policy?.source === 'random_inventory';
     const basePrices = form.watch('prices') ?? {};
-    const enabledPeriods = Object.entries(pricePeriods).filter(([period]) => basePrices[period] != null && basePrices[period] !== '');
+    const hasBasePrice = period => basePrices[period] != null && basePrices[period] !== '';
     return element(react.Fragment, null, element(ui.Field, {
       control: form.control,
       name: policyField,
@@ -87,6 +87,27 @@
           (country, position) => position === index ? {...country, [key]: value} : country,
         ));
         const inputClass = 'flex h-9 w-full rounded-md border border-input bg-background px-3 text-sm';
+        const renderPrice = (country, index, period, label) => {
+          const enabled = hasBasePrice(period);
+          return element('label', {key: period, className: 'block space-y-1 text-xs'},
+            element('span', null, label),
+            element('div', {className: 'relative'},
+              element('span', {className: 'pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground', 'aria-hidden': true}, '¥'),
+              element('input', {
+                className: inputClass + ' pl-7 disabled:cursor-not-allowed disabled:opacity-50',
+                type: 'number', min: '0.01', max: '21474836.47', step: '0.01', disabled: !enabled,
+                'aria-label': `第 ${index + 1} 项${label}价格`,
+                placeholder: enabled ? String(basePrices[period]) : '先填写套餐价',
+                value: country.prices?.[period] ?? '',
+                onChange: event => {
+                  const prices = {...country.prices};
+                  if (event.target.value === '') delete prices[period];
+                  else prices[period] = event.target.value;
+                  update(index, 'prices', prices);
+                },
+              })),
+          );
+        };
         return element(ui.Item, {className: 'md:col-span-2'},
           element('div', {className: 'flex items-center justify-between gap-2'},
             element(ui.Label, null, '可选国家或地区'),
@@ -104,20 +125,13 @@
             element(ui.Button, {className: 'col-start-3 row-start-1 md:col-auto md:row-auto', type: 'button', variant: 'ghost', size: 'sm',
               'aria-label': `移除第 ${index + 1} 项`,
               onClick: () => field.onChange(countries.filter((_, position) => position !== index))}, '移除')),
-            enabledPeriods.length ? element('fieldset', {className: 'grid grid-cols-2 gap-2 sm:grid-cols-3'},
+            element('fieldset', {className: 'space-y-3'},
               element('legend', {className: 'mb-1 text-xs text-muted-foreground'}, '国家或地区售价（元），留空沿用套餐价'),
-              ...enabledPeriods.map(([period, label]) => element('label', {key: period, className: 'block space-y-1 text-xs'},
-                element('span', null, label),
-                element('input', {className: inputClass, type: 'number', min: '0.01', max: '21474836.47', step: '0.01',
-                  'aria-label': `第 ${index + 1} 项${label}价格`, placeholder: String(basePrices[period]),
-                  value: country.prices?.[period] ?? '', onChange: event => {
-                    const prices = {...country.prices};
-                    if (event.target.value === '') delete prices[period];
-                    else prices[period] = event.target.value;
-                    update(index, 'prices', prices);
-                  }}),
-              )),
-            ) : null,
+              element('div', {className: 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4'},
+                ...Object.entries(recurringPeriods).map(([period, label]) => renderPrice(country, index, period, label))),
+              hasBasePrice('onetime') ? element('div', {className: 'grid grid-cols-1 gap-4 sm:grid-cols-2'},
+                renderPrice(country, index, 'onetime', '流量包')) : null,
+            ),
           )),
           element(ui.Message),
         );
