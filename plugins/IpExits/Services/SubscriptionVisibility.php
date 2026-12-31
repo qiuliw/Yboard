@@ -107,8 +107,9 @@ class SubscriptionVisibility
         $byName[$root]['proxies'] = $rootMembers;
         foreach ($members as $country => $nodes) {
             $byName[$country] = [
-                'name' => $country, 'type' => 'load-balance', 'strategy' => 'round-robin', 'proxies' => $nodes,
-                'url' => $auto['url'] ?? 'https://www.gstatic.com/generate_204', 'interval' => $auto['interval'] ?? 300,
+                'name' => $country,
+                'type' => 'select',
+                'proxies' => [$nodes[array_rand($nodes)]],
             ];
         }
 
