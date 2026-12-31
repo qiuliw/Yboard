@@ -67,6 +67,7 @@ class SubscriptionVisibility
             unset($config[self::COUNTRY_GROUP_SETTING]);
             if (is_string($automatic) && $root !== null) {
                 $config['proxy-groups'] = $this->appendCountryGroups($config['proxy-groups'], $servers, $present, $exclusive, $root, $automatic);
+                $config = $this->hideAutomaticGroups($config, $root, $automatic);
             }
         }
         if ($config['proxy-groups'] !== $groups || $countryRouting) {
@@ -115,6 +116,52 @@ class SubscriptionVisibility
         }
 
         return array_values($byName);
+    }
+
+    private function hideAutomaticGroups(array $config, string $root, string $automatic): array
+    {
+        $groups = array_column($config['proxy-groups'], null, 'name');
+        if (($groups[$root]['type'] ?? null) !== 'select') {
+            return $config;
+        }
+
+        $hidden = [];
+        foreach ([$automatic => 'url-test', '故障转移' => 'fallback'] as $name => $type) {
+            if (($groups[$name]['type'] ?? null) === $type) {
+                $hidden[] = $name;
+            }
+        }
+        if (!$hidden) {
+            return $config;
+        }
+
+        $rootGroup = $groups[$root];
+        $choices = $rootGroup['proxies'] ?? [];
+        $oldDefault = $rootGroup['default-selected'] ?? ($choices[0] ?? null);
+        $visible = array_values(array_diff($choices, $hidden)) ?: ['REJECT'];
+        if (in_array($oldDefault, $hidden, true)) {
+            $preferred = array_values(array_diff($visible, ['DIRECT']))[0] ?? $visible[0];
+            $rootGroup['default-selected'] = $preferred;
+            $visible = [$preferred, ...array_values(array_diff($visible, [$preferred]))];
+        }
+        $rootGroup['proxies'] = $visible;
+        $groups[$root] = $rootGroup;
+
+        foreach ($hidden as $name) {
+            $remaining = $groups;
+            unset($remaining[$name]);
+            $otherConfig = array_replace($config, ['proxy-groups' => array_values($remaining)]);
+            // Keep the definition hidden if any other configuration still refers to it.
+            if (str_contains(json_encode($otherConfig, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR), $name)) {
+                $groups[$name]['hidden'] = true;
+            } else {
+                unset($groups[$name]);
+            }
+        }
+
+        $config['proxy-groups'] = array_values($groups);
+
+        return $config;
     }
 
     private function appendExclusiveNodes(
