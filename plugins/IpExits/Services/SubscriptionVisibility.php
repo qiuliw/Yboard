@@ -109,7 +109,8 @@ class SubscriptionVisibility
             $byName[$country] = [
                 'name' => $country,
                 'type' => 'select',
-                'proxies' => [$nodes[array_rand($nodes)]],
+                'proxies' => $nodes,
+                'default-selected' => $nodes[array_rand($nodes)],
             ];
         }
 
